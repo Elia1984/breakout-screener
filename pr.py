@@ -3,12 +3,15 @@ from __future__ import annotations
 import html
 import json
 import logging
+import math
 import os
 import re
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
+from datetime import time as dtime
 from pathlib import Path
 from typing import Any, Iterator
 from zoneinfo import ZoneInfo
@@ -94,6 +97,17 @@ def apply_custom_theme() -> None:
                 color: #111827 !important;
             }
             [role="option"] { background: #ffffff !important; color: #111827 !important; }
+            /* Переключатель «Минутный график» (segmented control): в тёмной теме телефона
+               невыбранный вариант был тёмной плашкой без читаемой надписи. */
+            [data-testid="stButtonGroup"] button {
+                background: #ffffff !important;
+                color: #111827 !important;
+                border: 1px solid #d0d5dd !important;
+            }
+            [data-testid="stButtonGroup"] button[kind$="Active"] {
+                background: #e8f0fe !important;
+                border-color: #175cd3 !important;
+            }
             [role="option"]:hover { background: #eef2f6 !important; }
             /* Кнопки: синяя основная и светлая обычная, текст всегда контрастный */
             .stButton > button, .stDownloadButton > button, .stFormSubmitButton > button {
@@ -678,6 +692,10 @@ def apply_custom_theme() -> None:
             .pattern-chart-svg svg {
                 display: block;
                 width: 100%;
+                /* height:auto обязателен: у <svg> стоит атрибут height="360", и без
+                   этой строки на телефоне график рисовался 350×360 с пустыми полосами
+                   сверху и снизу — лента карточек вырастала в разы. */
+                height: auto;
                 aspect-ratio: 2.1 / 1;
                 object-fit: contain;
                 border: 1px solid #eef2f6;
@@ -778,6 +796,7 @@ def apply_custom_theme() -> None:
             .market-chart svg {
                 display: block;
                 width: 100%;
+                height: auto;
                 aspect-ratio: 2.1 / 1;
                 object-fit: contain;
                 border-radius: 7px;
@@ -1071,14 +1090,16 @@ DATA_SOURCE_LABELS = {
     DATA_SOURCE_YAHOO: "Yahoo Finance",
 }
 
-# ── ДВА СКРИНЕРА ──────────────────────────────────────────────────
-# В приложении ровно два поиска, оба дневные, оба читаются под закрытие рынка.
-# Всё остальное (VCP-сжатие, Spring-отскок, интрадей-Pulse, старый пробой вниз
+# ── ТРИ СКРИНЕРА ──────────────────────────────────────────────────
+# Два дневных поиска, оба читаются под закрытие рынка, и с 01.12.2026 третий —
+# «Вне сессии»: постмаркет и премаркет, перенесённый из PULSE (cl.py) с тем же
+# правилом отбора. Всё остальное (VCP-сжатие, Spring-отскок, интрадей-Pulse, старый пробой вниз
 # с перебором конкретных put-контрактов) вырезано из кода 27.10.2026 по просьбе
 # хозяина файла — не спрятано из меню, а удалено вместе с настройками, ветками,
 # чипами и подписями. Телефон должен показывать только то, чем реально торгуют.
 SIG_COMBO = "BASE_PLUS_RVOL"
 SIG_DOWN_OPT = "DOWN_TODAY_OPTIONS"
+SIG_OFFSESSION = "OFF_SESSION_SURGE"
 
 # SIG_BASE и SIG_RVOL — ЛЕГАСИ. Отдельных режимов «только взрыв базы» и «только
 # RVOL» больше нет, но строки результатов с этими кодами лежат в session_state от
@@ -1090,10 +1111,12 @@ SCANNER_COMBO = "BASE_PLUS_RVOL"
 # Значение строки меняли вместе с правилами: иначе старые находки из
 # session_state, найденные по ПРЕЖНИМ условиям, всплывали бы как свежие.
 SCANNER_DOWN_OPT = "DOWN_TODAY_OPTIONS"
+SCANNER_OFFSESSION = "OFF_SESSION_SURGE"
 
 SCANNER_LABELS = {
     SCANNER_COMBO: "Взрыв из базы + RVOL",
     SCANNER_DOWN_OPT: "Падает сегодня · опционы",
+    SCANNER_OFFSESSION: "Вне сессии · постмаркет + премаркет",
 }
 SCANNER_HELP = {
     SCANNER_COMBO: (
@@ -1112,21 +1135,32 @@ SCANNER_HELP = {
         "только тикеры с живыми опционами — есть и call, и put с экспирацией в "
         "ближайшие два месяца, то есть торговать опционом реально сегодня."
     ),
+    SCANNER_OFFSESSION: (
+        "Работает всю «серую зону», пока основная сессия закрыта. ВЕЧЕРОМ сравнивает "
+        "сегодняшний постмаркет с самым громким постмаркетом прошлых дней, УТРОМ — "
+        "премаркет с премаркетами. Ловит то, что дневные режимы пропускают: вышла "
+        "новость (отчёт после закрытия, утренний релиз), и в бумагу зашёл объём, пока "
+        "рынок закрыт. Направление не важно: и рост, и падение. Тот же поиск, что "
+        "«Вне сессии» в PULSE."
+    ),
 }
 SCANNER_SUBTITLES = {
     SCANNER_COMBO: "Полный рынок · «Взрыв из базы» ИЛИ RVOL · ограничитель хода от вчерашнего закрытия",
     SCANNER_DOWN_OPT: "Полный рынок · открытие внутри вчерашнего диапазона · сейчас ниже открытия · только с живыми опционами",
+    SCANNER_OFFSESSION: "Полный рынок · постмаркет против прошлых постмаркетов · премаркет против прошлых премаркетов",
 }
 
 SIGNAL_LABELS = {
     SIG_COMBO: "ВЗРЫВ ИЗ БАЗЫ + RVOL",
     SIG_DOWN_OPT: "ПАДАЕТ СЕГОДНЯ · ЕСТЬ ОПЦИОНЫ",
+    SIG_OFFSESSION: "ВНЕ СЕССИИ",
     SIG_BASE: "ВЗРЫВ ОБЪЁМА ИЗ БАЗЫ",
     SIG_RVOL: "ОТНОСИТЕЛЬНЫЙ ОБЪЁМ RVOL",
 }
 SIGNAL_SHORT_LABELS = {
     SIG_COMBO: "База+RVOL",
     SIG_DOWN_OPT: "Падает сегодня",
+    SIG_OFFSESSION: "Вне сессии",
     SIG_BASE: "Взрыв базы",
     SIG_RVOL: "RVOL",
 }
@@ -1872,6 +1906,16 @@ class ScanConfig:
     # движение она уже прошла, и подбирать её под шорт поздно.
     down_max_gap_down_pct: float = 0.0
 
+    # ── Вне сессии · постмаркет + премаркет ──
+    # Значения по умолчанию — те же, что у режима «Вне сессии» в PULSE (cl.py),
+    # чтобы оба приложения находили одно и то же.
+    pm_days: int = 5                # с такими же сессиями скольких прошлых дней сравниваем
+    pm_mult: float = 3.0            # сегодня ≥ mult × САМОГО ГРОМКОГО из них
+    pm_min_dollar: int = 100_000    # минимум денег в текущей сессии
+    pm_use_max_move: bool = False   # отсекать ли бумаги, уже далеко ушедшие вне сессии
+    pm_max_move_pct: float = 30.0   # предел хода от последнего закрытия, %
+    pm_force: bool = False          # показать утренний премаркет задним числом
+
 
 def now_et() -> datetime:
     return datetime.now(MARKET_TZ)
@@ -2030,18 +2074,320 @@ def normalize_ohlcv(df: pd.DataFrame | None, source: str) -> pd.DataFrame | None
     return data
 
 
+# ── БИРЖЕВОЙ КАЛЕНДАРЬ ─────────────────────────────────────────────
+# Перенесено из PULSE (cl.py) 01.12.2026 вместе с режимом «Вне сессии». Раньше статус
+# рынка смотрел только на выходные: в праздник шапка писала «Pre-Market активен», а в
+# короткий день (27.11, 24.12 — закрытие в 13:00) — «Основная сессия до 16:00».
+def _easter(year: int) -> date:
+    """Пасха по григорианскому календарю — нужна для Страстной пятницы."""
+    a = year % 19
+    b, c = divmod(year, 100)
+    d, e = divmod(b, 4)
+    g = (8 * b + 13) // 25
+    h = (19 * a + b - d - g + 15) % 30
+    i, k = divmod(c, 4)
+    l = (32 + 2 * e + 2 * i - h - k) % 7
+    mth = (a + 11 * h + 19 * l) // 433
+    month = (h + l - 7 * mth + 90) // 25
+    day = (h + l - 7 * mth + 33 * month + 19) % 32
+    return date(year, month, day)
+
+
+def _nth_weekday(year: int, month: int, weekday: int, n: int) -> date:
+    """N-й <weekday> месяца (n=-1 — последний). Понедельник = 0."""
+    if n > 0:
+        d = date(year, month, 1)
+        d += timedelta(days=(weekday - d.weekday()) % 7)
+        return d + timedelta(weeks=n - 1)
+    nxt = date(year + (month == 12), (month % 12) + 1, 1)
+    d = nxt - timedelta(days=1)
+    return d - timedelta(days=(d.weekday() - weekday) % 7)
+
+
+def holiday_name(day: date) -> str:
+    """Название биржевого праздника США, если день — праздник. Иначе пусто.
+    Перенос как на NYSE: суббота → пятница, воскресенье → понедельник."""
+    y = day.year
+
+    def observed(d: date) -> date:
+        if d.weekday() == 5:
+            return d - timedelta(days=1)
+        if d.weekday() == 6:
+            return d + timedelta(days=1)
+        return d
+
+    table = {
+        observed(date(y, 1, 1)):   "Новый год",
+        _nth_weekday(y, 1, 0, 3):  "День Мартина Лютера Кинга",
+        _nth_weekday(y, 2, 0, 3):  "День президентов",
+        _easter(y) - timedelta(days=2): "Страстная пятница",
+        _nth_weekday(y, 5, 0, -1): "День памяти",
+        observed(date(y, 6, 19)):  "Джунтинс — день освобождения",
+        observed(date(y, 7, 4)):   "День независимости",
+        _nth_weekday(y, 9, 0, 1):  "День труда",
+        _nth_weekday(y, 11, 3, 4): "День благодарения",
+        observed(date(y, 12, 25)): "Рождество",
+    }
+    return table.get(day, "")
+
+
+@st.cache_data(ttl=24 * 3600, show_spinner=False)
+def _trading_calendar_ok() -> dict[str, str]:
+    """Календарь торгов от Alpaca: {дата: время закрытия «HH:MM»}. Кэш на сутки.
+    Знает праздники и УКОРОЧЕННЫЕ дни (закрытие в 13:00). Сбой — исключение, чтобы
+    пустой ответ не лёг в суточный кэш (обёртка ниже помнит сбой только 5 минут).
+
+    Календарь одинаковый на боевом и бумажном адресе Alpaca, а ключи у пользователя
+    могут быть от любого из них — пробуем оба."""
+    if not (ALPACA_KEY and ALPACA_SECRET):
+        return {}
+    today = now_et().date()
+    last_error: Exception | None = None
+    bases = tuple(dict.fromkeys((ALPACA_TRADING_BASE, "https://api.alpaca.markets",
+                                 "https://paper-api.alpaca.markets")))
+    for base in bases:
+        try:
+            resp = requests.get(
+                f"{base}/v2/calendar",
+                headers=ALPACA_HEADERS,
+                params={"start": (today - timedelta(days=30)).isoformat(),
+                        "end": (today + timedelta(days=120)).isoformat()},
+                timeout=DATA_TIMEOUT_SEC,
+            )
+            if resp.status_code in {401, 403}:
+                last_error = RuntimeError(f"Alpaca calendar {resp.status_code} на {base}")
+                continue
+            resp.raise_for_status()
+            payload = resp.json()
+            cal = {str(d["date"]): str(d.get("close") or "16:00")
+                   for d in (payload if isinstance(payload, list) else [])}
+            if cal:
+                return cal
+            last_error = RuntimeError("Alpaca отдала пустой календарь")
+        except Exception as exc:
+            last_error = exc
+    LOGGER.warning("trading calendar failed: %s", last_error)
+    raise RuntimeError(f"календарь торгов недоступен: {last_error}")
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def trading_calendar() -> dict[str, str]:
+    """Календарь с короткой памятью о сбое: удачный живёт сутки, сбой — 5 минут."""
+    try:
+        return _trading_calendar_ok()
+    except Exception:
+        return {}
+
+
+def market_day_info(day: date | None = None) -> tuple[bool, int, str]:
+    """→ (торговый ли день, минута закрытия, пояснение почему закрыт).
+    Календарь не доехал — праздники знаем по правилам, не знаем только короткие дни."""
+    day = day or now_et().date()
+    cal = trading_calendar()
+    if not cal:
+        if day.weekday() >= 5:
+            return False, 16 * 60, "выходной"
+        name = holiday_name(day)
+        if name:
+            return False, 16 * 60, f"праздник: {name}"
+        return True, 16 * 60, ""
+    key = day.isoformat()
+    if key in cal:
+        try:
+            hh, mm = cal[key].split(":")[:2]
+            return True, int(hh) * 60 + int(mm), ""
+        except Exception:
+            return True, 16 * 60, ""
+    if day.weekday() >= 5:
+        return False, 16 * 60, "выходной"
+    name = holiday_name(day)
+    return False, 16 * 60, (f"праздник: {name}" if name else "биржа закрыта")
+
+
 def get_market_status() -> tuple[str, str]:
     current = now_et()
-    if current.weekday() >= 5:
-        return "warning", "Рынок закрыт: выходной"
     minute = current.hour * 60 + current.minute
+    trading, close_min, why = market_day_info(current.date())
+    if not trading:
+        return "warning", (f"Рынок закрыт: {why}" if why else "Рынок закрыт")
     if 4 * 60 <= minute < 9 * 60 + 30:
         return "info", "Pre-Market активен (4:00-9:30 ET)"
-    if 9 * 60 + 30 <= minute <= 16 * 60:
-        return "success", "Основная сессия открыта (9:30-16:00 ET)"
-    if 16 * 60 < minute <= 20 * 60:
-        return "info", "Post-Market активен (16:00-20:00 ET)"
+    if 9 * 60 + 30 <= minute <= close_min:
+        short = "" if close_min == 16 * 60 else " · СОКРАЩЁННЫЙ ДЕНЬ"
+        return "success", f"Основная сессия открыта (9:30-{_hm(close_min)} ET){short}"
+    if close_min < minute <= 20 * 60:
+        return "info", f"Post-Market активен ({_hm(close_min)}-20:00 ET)"
     return "warning", "Рынок закрыт"
+
+
+# ── ВНЕ СЕССИИ: ОКНА ПОСТМАРКЕТА И ПРЕМАРКЕТА ──────────────────────
+# Тот же расчёт, что в PULSE (cl.py), строка в строку.
+PM_START_MIN, PM_END_MIN = 240, 570      # премаркет 4:00–9:30 ET = 330 минут
+PM_BASE_FLOOR_DOLLARS = 2000.0           # пол базы: сессия тише этого считается за эту сумму
+# ПОСТМАРКЕТ — с закрытия+5 мин до закрытия+4 ч (16:05–19:59:59; в короткий день 13:05–16:59).
+# ПЕРВЫЕ 5 МИНУТ ПОСЛЕ ЗАКРЫТИЯ — НЕ ПОСТМАРКЕТ, а принты аукциона закрытия. Замер 25.11
+# (по 200 бумаг каждой биржи): минута 16:00 — 72–74% всего вечернего объёма, у NYSE
+# принты закрытия приходят до 16:04. С ними «самый громкий постмаркет» был бы просто
+# самым большим аукционом закрытия.
+AH_SKIP_MIN = 5
+AH_LEN_MIN = 240
+# Цена в списке рынка Nasdaq — ПОСЛЕДНЕЕ ЗАКРЫТИЕ, а не цена в текущей сессии. Бумага,
+# упавшая вечером или утром в твой коридор, там ещё дорогая. Берём список с запасом ×2;
+# настоящую цену проверяет сам отбор по сделкам текущей сессии. Как в PULSE.
+OFFSESSION_UNIVERSE_PRICE_SLACK = 2.0
+OFFSESSION_CHUNK = 200                   # бумаг в одном запросе минуток
+OFFSESSION_DEFAULT_MIN_PRICE = 0.10      # пол цены по умолчанию — как в PULSE
+OFFSESSION_DEFAULT_MAX_PRICE = 20.0      # потолок цены по умолчанию — как в PULSE
+
+
+def _hm(minute: int) -> str:
+    """Минута суток → «16:05»."""
+    return f"{minute // 60}:{minute % 60:02d}"
+
+
+def _prev_trading_day(day: date) -> date:
+    """Ближайший торговый день СТРОГО ДО day."""
+    d = day - timedelta(days=1)
+    for _ in range(12):
+        if market_day_info(d)[0]:
+            return d
+        d -= timedelta(days=1)
+    return d
+
+
+def _next_trading_day(day: date) -> date:
+    """Ближайший торговый день СТРОГО ПОСЛЕ day."""
+    d = day + timedelta(days=1)
+    for _ in range(12):
+        if market_day_info(d)[0]:
+            return d
+        d += timedelta(days=1)
+    return d
+
+
+def _when_txt(day: date, today: date) -> str:
+    """«сегодня» / «завтра» / «в понедельник 07.12»."""
+    if day == today:
+        return "сегодня"
+    if day == today + timedelta(days=1):
+        return "завтра"
+    names = ["в понедельник", "во вторник", "в среду", "в четверг", "в пятницу",
+             "в субботу", "в воскресенье"]
+    return f"{names[day.weekday()]} {day:%d.%m}"
+
+
+def ext_session(now: datetime | None = None) -> tuple[str, date, str, str]:
+    """Какая сессия ВНЕ основных торгов сейчас главная. → (вид, день, состояние, текст).
+
+    Вечером — ПОСТМАРКЕТ против прошлых постмаркетов, утром — ПРЕМАРКЕТ против прошлых
+    премаркетов. Склеивать их в одно окно нельзя: вечером объём другой, и база
+    «вечер+утро» глушила бы утренние сигналы.
+
+    вид: "pre" | "post". состояние:
+      "active"  — окно идёт, автоскан ищет;
+      "regular" — идёт основная сессия: премаркет кончился, постмаркет ещё не начался;
+      "done"    — постмаркет кончился, премаркет не начался (ночь, выходные): сделок
+                  нет, показываем ИТОГ последнего постмаркета.
+    """
+    now = now or now_et()
+    today = now.date()
+    minute = now.hour * 60 + now.minute
+    trading, close, why = market_day_info(today)
+    ah_start, ah_end = close + AH_SKIP_MIN, close + AH_LEN_MIN
+    if trading and PM_START_MIN <= minute < PM_END_MIN:
+        done = minute - PM_START_MIN
+        left = PM_END_MIN - minute
+        return "pre", today, "active", (
+            f"🌅 Премаркет ИДЁТ: пройдено {done // 60} ч {done % 60} мин из 5 ч 30 мин. "
+            f"До открытия рынка {left // 60} ч {left % 60} мин.")
+    if trading and PM_END_MIN <= minute < ah_start:
+        left = ah_start - minute
+        return "pre", today, "regular", (
+            f"☀️ Идёт основная сессия. Премаркет закончился в 9:30 — утренние всплески "
+            f"отыграны, смотри «{SCANNER_LABELS[SCANNER_COMBO]}». В {_hm(ah_start)} ET "
+            f"режим сам перейдёт на постмаркет — через {left // 60} ч {left % 60} мин.")
+    if trading and ah_start <= minute < ah_end:
+        done, left = minute - ah_start, ah_end - minute
+        return "post", today, "active", (
+            f"🌆 Постмаркет ИДЁТ: пройдено {done // 60} ч {done % 60} мин, до конца "
+            f"({_hm(ah_end)} ET) {left // 60} ч {left % 60} мин.")
+    # Ночь или выходной: торгов нет до 4:00 следующего торгового дня.
+    if trading and minute >= ah_end:
+        day, nxt = today, _next_trading_day(today)
+        head = f"🌙 Постмаркет закончился в {_hm(ah_end)} ET."
+    elif trading:                                   # тот же день, до 4:00
+        day, nxt = _prev_trading_day(today), today
+        left = PM_START_MIN - minute
+        head = (f"🌙 Ночь: премаркет начнётся в 4:00 ET — через {left // 60} ч "
+                f"{left % 60} мин, автоскан перейдёт на него сам.")
+    else:
+        day, nxt = _prev_trading_day(today), _next_trading_day(today)
+        head = f"🌙 Сегодня торгов нет ({why or 'биржа закрыта'})."
+    prev_close = market_day_info(day)[1]
+    tail = ("" if nxt == today else f" Премаркет — {_when_txt(nxt, today)} в 4:00 ET, "
+                                    f"автоскан перейдёт на него сам.")
+    return "post", day, "done", (
+        f"{head} Показываю ИТОГ постмаркета {day:%d.%m} ({_hm(prev_close + AH_SKIP_MIN)}–"
+        f"{_hm(prev_close + AH_LEN_MIN)} ET): до премаркета сделок нет.{tail}")
+
+
+def ext_target(force: bool = False) -> tuple[str, date, str, str]:
+    """Что сканировать: текущую сессию из ext_session() или, с переключателем «Показать
+    утренний премаркет», последний премаркет задним числом (state = "forced")."""
+    kind, day, state, msg = ext_session()
+    if force and not (kind == "pre" and state == "active"):
+        now = now_et()
+        t = now.date()
+        if market_day_info(t)[0] and now.hour * 60 + now.minute >= PM_START_MIN:
+            d = t
+        else:
+            d = _prev_trading_day(t)
+        return "pre", d, "forced", (f"Показан премаркет {d:%d.%m} (4:00–9:29 ET) задним "
+                                    f"числом — это прошлое, а не живые сигналы.")
+    return kind, day, state, msg
+
+
+def ext_session_key(kind: str, day: date) -> str:
+    """Метка сессии в строке результата: «post:2026-12-01». По ней старые находки другой
+    сессии не смешиваются с текущими, а Telegram шлёт тикер раз за СЕССИЮ."""
+    return f"{kind}:{day.isoformat()}"
+
+
+def _ext_bounds(day: date, kind: str = "pre") -> tuple[datetime, datetime]:
+    """Границы сессии вне основных торгов (время ET, конец ВКЛЮЧИТЕЛЬНО).
+    pre — 04:00:00–09:29:59; post — закрытие+5 мин … закрытие+4 ч − 1 с."""
+    base = datetime.combine(day, dtime(0, 0), MARKET_TZ)
+    if kind == "post":
+        close = market_day_info(day)[1]
+        return (base + timedelta(minutes=close + AH_SKIP_MIN),
+                base + timedelta(minutes=close + AH_LEN_MIN) - timedelta(seconds=1))
+    return base.replace(hour=4), base.replace(hour=9, minute=29, second=59)
+
+
+def _ext_last_call(day: date, kind: str = "pre") -> datetime:
+    """Обязательный последний скан сессии — за 2 минуты до конца: 9:28 и 19:58."""
+    return _ext_bounds(day, kind)[1].replace(second=0) - timedelta(minutes=1)
+
+
+def _next_ext_start(now: datetime) -> datetime:
+    """Когда начнётся ближайшее окно (премаркет 4:00 или постмаркет закрытие+5 мин)."""
+    d = now.date()
+    for _ in range(12):
+        if market_day_info(d)[0]:
+            for k in ("pre", "post"):
+                start = _ext_bounds(d, k)[0]
+                if start > now:
+                    return start
+        d += timedelta(days=1)
+    return now + timedelta(days=1)
+
+
+def _pm_window(day: date, kind: str = "pre") -> tuple[str, str]:
+    """ISO-границы окна. КОНЕЦ премаркета — 09:29:59, а не 09:30: у Alpaca `end`
+    включительный, а минутка помечена временем НАЧАЛА — с 09:30 приезжала бы свеча
+    открытия основной сессии и раздувала базу прошлых дней (замер 13–19.11: медиана ×3)."""
+    start, end = _ext_bounds(day, kind)
+    return start.isoformat(), end.isoformat()
 
 
 def is_extended_session_timestamp(value: Any) -> bool:
@@ -2284,6 +2630,9 @@ def snapshot_universe_rows(
     return rows
 
 
+UNIVERSE_FALLBACK_STATUS: dict[str, int] = {"failed_batches": 0}
+
+
 @st.cache_data(ttl=UNIVERSE_SNAPSHOT_CACHE_TTL_SEC, show_spinner=False)
 def get_alpaca_fallback_tickers(
     exchange: str,
@@ -2300,27 +2649,37 @@ def get_alpaca_fallback_tickers(
         return []
 
     rows: list[dict[str, Any]] = []
+    failed_batches = 0
     for batch in chunks(list(metadata), UNIVERSE_SNAPSHOT_CHUNK):
-        try:
-            response = requests.get(
-                f"{ALPACA_BASE}/v2/stocks/snapshots",
-                headers=ALPACA_HEADERS,
-                params={"symbols": ",".join(batch), "feed": "delayed_sip"},
-                timeout=DATA_TIMEOUT_SEC * 2,
-            )
-            if response.status_code in {401, 403}:
-                return []
-            response.raise_for_status()
-            rows.extend(
-                snapshot_universe_rows(
-                    response.json(),
-                    metadata,
-                    min_price,
-                    max_price,
+        for attempt in range(2):
+            try:
+                response = requests.get(
+                    f"{ALPACA_BASE}/v2/stocks/snapshots",
+                    headers=ALPACA_HEADERS,
+                    params={"symbols": ",".join(batch), "feed": "delayed_sip"},
+                    timeout=DATA_TIMEOUT_SEC * 2,
                 )
-            )
-        except Exception as exc:
-            LOGGER.warning("Alpaca universe snapshots failed: %s", exc)
+                if response.status_code in {401, 403}:
+                    return []
+                response.raise_for_status()
+                rows.extend(
+                    snapshot_universe_rows(
+                        response.json(),
+                        metadata,
+                        min_price,
+                        max_price,
+                    )
+                )
+                break
+            except Exception as exc:
+                LOGGER.warning("Alpaca universe snapshots failed (try %s): %s", attempt + 1, exc)
+                if attempt == 0:
+                    time.sleep(0.4)
+                else:
+                    failed_batches += 1
+    # Неполный список не должен жить в кэше 5 минут: get_market_tickers увидит отметку
+    # и сбросит кэш, чтобы следующий скан попробовал заново.
+    UNIVERSE_FALLBACK_STATUS["failed_batches"] = failed_batches
     return rows
 
 
@@ -2354,28 +2713,56 @@ def get_us_tickers(exchange: str) -> set[str]:
     }
     exchanges = ["nasdaq", "nyse", "amex"] if exchange == "ALL" else [exchange.lower()]
     out: set[str] = set()
+    failed: list[str] = []
     for ex in exchanges:
-        try:
-            resp = requests.get(
-                "https://api.nasdaq.com/api/screener/stocks",
-                params={
-                    "tableonly": "true",
-                    "limit": 10000,
-                    "exchange": ex,
-                    "country": "united_states",
-                },
-                headers=headers,
-                timeout=20,
-            )
-            resp.raise_for_status()
-            rows = ((resp.json().get("data") or {}).get("table") or {}).get("rows") or []
-            for row in rows:
-                sym = str(row.get("symbol") or "").strip().upper()
-                if sym:
-                    out.add(sym)
-        except Exception as exc:
-            LOGGER.warning("US ticker list failed for %s: %s", ex, exc)
+        got: set[str] = set()
+        for attempt in range(2):
+            try:
+                resp = requests.get(
+                    "https://api.nasdaq.com/api/screener/stocks",
+                    params={
+                        "tableonly": "true",
+                        "limit": 10000,
+                        "exchange": ex,
+                        "country": "united_states",
+                    },
+                    headers=headers,
+                    timeout=20,
+                )
+                resp.raise_for_status()
+                rows = ((resp.json().get("data") or {}).get("table") or {}).get("rows") or []
+                got = {str(row.get("symbol") or "").strip().upper() for row in rows}
+                got.discard("")
+                if got:
+                    break
+            except Exception as exc:
+                LOGGER.warning("US ticker list failed for %s (try %s): %s", ex, attempt + 1, exc)
+            if attempt == 0:
+                time.sleep(0.4)
+        if not got:
+            failed.append(ex.upper())
+        out |= got
+    # ВСЁ ИЛИ НИЧЕГО. Раньше сбой одной биржи молча давал список без неё, и он ложился
+    # в кэш на 6 часов: фильтр «Только американский рынок» выкидывал ВСЕ бумаги этой
+    # биржи, а на экране это выглядело как обычный отсев иностранцев. Исключение в
+    # кэш не попадает — фильтр честно отключится с пометкой, а следующий скан
+    # попробует снова.
+    if failed:
+        raise RuntimeError(f"список компаний США не загрузился для {', '.join(failed)}")
     return out
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def us_tickers_or_empty(exchange: str) -> frozenset[str]:
+    """Список компаний США с короткой памятью о СБОЕ, как у календаря. Удачный список
+    живёт 6 часов (кэш get_us_tickers), а сбой помнится 5 минут: без этого при лежащем
+    api.nasdaq.com каждый прогон заново ждал бы повторы по всем биржам (до двух минут),
+    и автоскан тратил бы это время на каждой пачке."""
+    try:
+        return frozenset(get_us_tickers(exchange))
+    except Exception as exc:
+        LOGGER.warning("Country filter disabled: %s", exc)
+        return frozenset()
 
 
 def filter_universe_by_country(
@@ -2386,7 +2773,7 @@ def filter_universe_by_country(
     """Отсев по стране эмитента. → (список, честное примечание для экрана)."""
     if country_mode != COUNTRY_US_ONLY:
         return universe, ""
-    us = get_us_tickers(exchange)
+    us = us_tickers_or_empty(exchange)
     if not us:
         return universe, (
             "Список компаний США не загрузился — фильтр по стране временно отключён, "
@@ -2396,6 +2783,27 @@ def filter_universe_by_country(
     cut = len(universe) - len(kept)
     note = f"Только американский рынок: {len(kept)} из {len(universe)} (отсеяно {cut})"
     return kept, note
+
+
+def filter_universe_no_cap(universe: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], str]:
+    """Режим «Вне сессии», как в PULSE: убрать SPAC и фонды без капитализации.
+
+    У скринера Nasdaq нет капитализации почти исключительно у SPAC, фондов и долговых
+    бумаг. SPAC стоит на цене траста (~$10) и не ходит, а по объёму вне сессии пролезает
+    куда угодно (вечерние кроссы фондов). Второй признак SPAC — «Acquisition» в названии.
+    ЗАЩИТА: если капитализации нет почти у всех — значит работает запасной источник
+    списка (он её не отдаёт), и фильтр выключается сам."""
+    if not universe:
+        return universe, ""
+    have = sum(1 for t in universe if t.get("market_cap"))
+    if have < len(universe) * 0.3:
+        return universe, ("Капитализация не пришла почти ни по одной бумаге — фильтр SPAC "
+                          "и фондов временно отключён, показываем всё.")
+    spac = re.compile(r"\bacquisition\b", re.I)
+    kept = [t for t in universe
+            if t.get("market_cap") and not spac.search(str(t.get("name") or ""))]
+    cut = len(universe) - len(kept)
+    return kept, (f"Убраны SPAC и фонды без капитализации: {cut}" if cut else "")
 
 
 def copy_tickers_block(tickers: list[str]) -> str:
@@ -2471,6 +2879,20 @@ def get_market_tickers(
         return primary
     LOGGER.warning("Nasdaq universe is unavailable; using NasdaqTrader + Alpaca delayed SIP fallback.")
     fallback = get_alpaca_fallback_tickers(exchange, min_price, max_price)
+    failed_batches = int(UNIVERSE_FALLBACK_STATUS.get("failed_batches") or 0)
+    if failed_batches:
+        # Не remember_error: скан на старте очищает «Диагностику», и пометка пропадала бы
+        # раньше, чем её увидят. Главный поток добавит её ПОСЛЕ скана.
+        notes = st.session_state.setdefault("universe_notes", [])
+        notes.append(
+            f"Список рынка (запасной источник) неполный: не загрузилось пачек {failed_batches} "
+            "по 500 бумаг. Следующий скан попробует снова."
+        )
+        UNIVERSE_FALLBACK_STATUS["failed_batches"] = 0
+        try:
+            get_alpaca_fallback_tickers.clear()
+        except Exception:
+            pass
     if not fallback:
         try:
             fetch_market_symbol_directory.clear()
@@ -2545,7 +2967,11 @@ def get_json_with_retry(
 
 
 @st.cache_data(ttl=ALPACA_CACHE_TTL_SEC, show_spinner=False)
-def fetch_alpaca_sip_batch(symbols: tuple[str, ...], days: int, realtime: bool = True) -> dict[str, pd.DataFrame]:
+def fetch_alpaca_sip_batch(symbols: tuple[str, ...], days: int, realtime: bool = True,
+                           min_bars: int | None = None) -> dict[str, pd.DataFrame]:
+    """Дневные свечи Alpaca SIP. Бумага с историей короче min_bars (по умолчанию days + 2)
+    отбрасывается. «Вне сессии» передаёт min_bars=1 — как PULSE, который берёт любую
+    непустую историю: у свежего листинга иначе пропало бы вчерашнее закрытие."""
     if not ALPACA_KEY or not ALPACA_SECRET or not symbols:
         return {}
 
@@ -2599,7 +3025,8 @@ def fetch_alpaca_sip_batch(symbols: tuple[str, ...], days: int, realtime: bool =
         if not rows:
             continue
         normalized = normalize_ohlcv(pd.DataFrame(rows), source_label)
-        if normalized is not None and len(normalized) >= days + 2:
+        need = days + 2 if min_bars is None else max(1, int(min_bars))
+        if normalized is not None and len(normalized) >= need:
             out[symbol] = normalized
     return out
 
@@ -2684,6 +3111,9 @@ def required_history_days(cfg: ScanConfig) -> int:
         # Самому условию хватает трёх закрытий, но график и средний объём
         # требуют истории, поэтому берём обычное окно.
         return max(DOWN_OPT_VOLUME_DAYS, CHART_VISIBLE_CANDLES)
+    if cfg.scanner_mode == SCANNER_OFFSESSION:
+        # Отбор идёт по минуткам (scan_offsession), дневки нужны только графику.
+        return CHART_VISIBLE_CANDLES
     # Объединённому режиму — бóльшая из двух потребностей обеих линеек.
     return max(int(cfg.rvol_avg_days), int(cfg.base_impulse_days), 5,
                CHART_VISIBLE_CANDLES)
@@ -2988,10 +3418,9 @@ def shortable_universe(day: str) -> tuple[frozenset[str], frozenset[str]]:
             LOGGER.info("Alpaca assets failed on %s: %s", base_url, exc)
             payload = None
     if not isinstance(payload, list) or not payload:
-        # Молчать нельзя: пустой справочник кэшируется на час, и колонка «Шорт»
-        # просто исчезла бы из выдачи без единого слова на экране.
-        remember_error("Шортабельность: справочник Alpaca не ответил, колонка «Шорт» будет пустой.")
-        return frozenset(), frozenset()
+        # Сбой — исключение: в часовой кэш он не попадёт, а filter_rows_with_options
+        # честно напишет об этом в «Диагностике» на КАЖДОМ скане, а не только на первом.
+        raise RuntimeError("справочник Alpaca /v2/assets не ответил")
     shortable: set[str] = set()
     easy: set[str] = set()
     for asset in payload:
@@ -3053,7 +3482,12 @@ def filter_rows_with_options(
             optionable_symbols.clear()
         except Exception:
             pass
-    shortable, easy_to_borrow = shortable_universe(day)
+    try:
+        shortable, easy_to_borrow = shortable_universe(day)
+    except Exception as exc:
+        LOGGER.info("Shortable lookup failed: %s", exc)
+        remember_error("Шортабельность: справочник Alpaca не ответил, колонка «Шорт» будет пустой.")
+        shortable, easy_to_borrow = frozenset(), frozenset()
     # Пустой ответ и сломанный источник — РАЗНЫЕ вещи. Если хотя бы одна пачка
     # прошла успешно, пустота означает «ни у кого из них нет опционов», и
     # выдачу надо честно обнулить. Выключать фильтр можно только когда не
@@ -3086,7 +3520,13 @@ def filter_rows_with_options(
     return kept
 
 
-@st.cache_data(ttl=ALPACA_CACHE_TTL_SEC, show_spinner=False)
+# Минутки для графиков — своя память на минуту. С общими 10 секундами каждое нажатие
+# «Выбрать», «Разобрать» или «×» заново качало 5 дней минуток по всем карточкам, и
+# телефон ждал по несколько секунд. Кнопка «Обновить все графики» память сбрасывает.
+MINUTE_CHART_CACHE_TTL_SEC = 60
+
+
+@st.cache_data(ttl=MINUTE_CHART_CACHE_TTL_SEC, show_spinner=False)
 def fetch_alpaca_minute_bars_batch(
     symbols: tuple[str, ...],
     count: int = MINUTE_CHART_VISIBLE_CANDLES,
@@ -3887,6 +4327,7 @@ def detect_signal(
             dollar_volume = int(rvol_setup.dollar_volume)
         return {
             "_sig": SIG_COMBO,
+            "_bar_date": df.index[-1].date().isoformat(),
             "_rvol": lead_ratio,
             "_score": score,
             "_move_pct": move_pct,
@@ -3906,6 +4347,9 @@ def detect_signal(
             "Биржа": ticker_info.get("exchange", ""),
             "Сигнал": f"{SIGNAL_LABELS[SIG_COMBO]} · {combo_note}",
             "Цена": round(price, 4),
+            # В выходные и до открытия последняя свеча — прошлая сессия. Без даты такие
+            # строки выглядели сегодняшними.
+            "Дата свечи": _bar_date_label(df),
             "Выход %": f"{move_pct:+.1f}%" if move_pct else "—",
             "Гэп сегодня": f"{gap_pct:+.1f}%",
             "Ход от вчера": f"{travel_pct:.1f}%",
@@ -3927,6 +4371,7 @@ def detect_signal(
         score = score_down_today(setup, cfg)
         return {
             "_sig": SIG_DOWN_OPT,
+            "_bar_date": df.index[-1].date().isoformat(),
             "_rvol": setup.volume_mult,
             "_score": score,
             "_move_pct": setup.intraday_pct,
@@ -3995,6 +4440,10 @@ def scan_market(
     total = len(ticker_infos)
     st.session_state.stats = {"checked": 0, "signals": 0}
     st.session_state.scan_errors = []
+    # Бумаги, которые скан НЕ смог проверить (свечи не пришли, детектор упал). Ручной
+    # пересканирование не должен стирать их прошлые находки — их ведь не перепроверили.
+    unevaluated: set[str] = set()
+    st.session_state.scan_unevaluated = unevaluated
 
     if total <= 0:
         st.session_state.last_scan_elapsed = format_elapsed_since(scan_started_at)
@@ -4017,12 +4466,14 @@ def scan_market(
         try:
             history = bars.get(str(ticker).upper())
             if history is None:
+                unevaluated.add(normalize_ticker_id(ticker))
                 st.session_state.stats["checked"] = idx
                 continue
             row = detect_signal(ticker_info, history, cfg, today)
         except Exception as exc:
             LOGGER.exception("Scan failed for %s", ticker)
             remember_error(f"{ticker}: {exc}")
+            unevaluated.add(normalize_ticker_id(ticker))
             row = None
 
         if row:
@@ -4047,6 +4498,422 @@ def scan_market(
     return sort_results(hits)
 
 
+# ── ВНЕ СЕССИИ: ПОСТМАРКЕТ + ПРЕМАРКЕТ ────────────────────────────
+# Тот же поиск, что режим «Вне сессии» в PULSE (cl.py): окна, база, порог, ход и
+# подписи совпадают строка в строку. Своё здесь только то, что требует телефон:
+# кэш истории живёт в памяти облачного приложения, а строки результата — в формате PR
+# (таблица, карточки с графиками, AI-разбор, Telegram).
+def _ext_bars_request(symbols: tuple[str, ...], start: str, end: str) -> dict[str, list[dict[str, Any]]]:
+    """Минутки 1Min по пачке тикеров за окно [start, end] (ISO, end включительно).
+    Бросает исключение при сбое или обрезанной пагинации: неполные объёмы хуже, чем
+    честная ошибка в «Диагностике» — с ними база прошлых дней тихо занижается."""
+    raw: dict[str, list[dict[str, Any]]] = {}
+    token: str | None = None
+    for _ in range(MAX_BARS_PAGES):
+        params: dict[str, Any] = {
+            "symbols": ",".join(symbols), "timeframe": "1Min",
+            "start": start, "end": end, "limit": 10000,
+            "feed": "sip", "adjustment": "split", "sort": "asc",
+        }
+        if token:
+            params["page_token"] = token
+        code, payload = get_json_with_retry(
+            f"{ALPACA_BASE}/v2/stocks/bars",
+            headers=ALPACA_HEADERS,
+            params=params,
+            timeout=DATA_TIMEOUT_SEC,
+        )
+        if code in {401, 403}:
+            raise RuntimeError(f"Alpaca {code}: нет доступа к минуткам SIP")
+        bars = payload.get("bars") or {}
+        if isinstance(bars, dict):
+            for sym, rows in bars.items():
+                if isinstance(rows, list):
+                    raw.setdefault(str(sym).upper(), []).extend(rows)
+        token = payload.get("next_page_token")
+        if not token:
+            return raw
+    raise RuntimeError(f"минутки не догрузились: больше {MAX_BARS_PAGES} страниц "
+                       f"({symbols[0]}…{symbols[-1]})")
+
+
+def _fetch_ext_day(symbols: tuple[str, ...], day: date, kind: str = "pre") -> dict[str, float]:
+    """Объём сессии вне основных торгов за ОДИН прошлый день. → {тикер: акций}.
+    Только минутки: часовик 09:00 накрывает час до 10:00, и в премаркет затекал бы
+    получас основной сессии (проверено в PULSE на 165 бумагах — разошлось 153)."""
+    if not (ALPACA_KEY and ALPACA_SECRET) or not symbols:
+        return {}
+    start, end = _pm_window(day, kind)
+    out: dict[str, float] = {}
+    for sym, bars in _ext_bars_request(symbols, start, end).items():
+        out[sym] = sum(float(b.get("v", 0) or 0) for b in bars)
+    return out
+
+
+@st.cache_resource(show_spinner=False)
+def _ext_history_store() -> dict[str, Any]:
+    """Память объёмов ПРОШЛЫХ сессий, одна на всё приложение — но только В ПРЕДЕЛАХ
+    сканируемой сессии, как кэш PULSE (он завязан на набор прошлых дней и качает историю
+    заново на каждой новой сессии).
+
+    Почему не навсегда: объёмы приходят с поправкой на сплит (adjustment=split) на день
+    загрузки. Сделала бумага обратный сплит 1:20 — вчерашний премаркет из старой памяти
+    в 20 раз больше настоящего, база задрана, и всплеск не находится до конца окна базы.
+    Новая сессия — история качается заново со свежей поправкой.
+    Внутри сессии помним ПО КАЖДОЙ БУМАГЕ, а не по пачке: список рынка фильтруется по цене
+    и от скана к скану сдвигается на пару бумаг — при кэше «по пачке» сдвиг сбивал бы все
+    следующие пачки, и история качалась бы заново каждый раз. Сбой пачки в память не попадает."""
+    return {"lock": threading.Lock(), "days": {}, "sessions": []}
+
+
+EXT_HISTORY_KEEP_SESSIONS = 3   # текущая + пара соседних (телефон и Mac могут смотреть разное)
+
+
+def fetch_ext_history(symbols: tuple[str, ...], days: tuple[date, ...],
+                      kind: str = "pre", session: str = "") -> dict[str, list[float]]:
+    """Объёмы сессий kind ("pre"/"post") за прошлые дни. → {тикер: [объём за день, …]}.
+    session — ключ сканируемой сессии ("post:2026-12-01"): память живёт только внутри неё.
+    День без сделок у бумаги в список не попадает — ровно как в PULSE."""
+    store = _ext_history_store()
+    session = session or f"{kind}:?"
+    with store["lock"]:
+        order = store["sessions"]
+        if session in order:
+            order.remove(session)
+        order.insert(0, session)
+        for old in order[EXT_HISTORY_KEEP_SESSIONS:]:
+            for key in [k for k in store["days"] if k[0] == old]:
+                store["days"].pop(key, None)
+        del order[EXT_HISTORY_KEEP_SESSIONS:]
+    hist: dict[str, list[float]] = {}
+    for day in days:
+        key = (session, kind, day.isoformat())
+        with store["lock"]:
+            entry = store["days"].setdefault(key, {"vols": {}, "done": set()})
+            missing = tuple(sym for sym in symbols if sym not in entry["done"])
+        if missing:
+            vols = _fetch_ext_day(missing, day, kind)
+            with store["lock"]:
+                entry["vols"].update(vols)
+                entry["done"].update(missing)
+        vols_day = entry["vols"]
+        for sym in symbols:
+            vol = vols_day.get(sym)
+            if vol is not None:
+                hist.setdefault(sym, []).append(vol)
+    return hist
+
+
+def fetch_ext_today(symbols: tuple[str, ...], day: date, kind: str = "pre",
+                    realtime: bool = True) -> dict[str, dict[str, float]]:
+    """Текущая сессия (премаркет или постмаркет): объём, цены, крупнейшая минута. Без кэша.
+    С задержкой SIP (не real-time) конец окна сдвигается на 16 минут назад."""
+    if not (ALPACA_KEY and ALPACA_SECRET) or not symbols:
+        return {}
+    start_dt, end_dt = _ext_bounds(day, kind)
+    end_dt = min(end_dt, alpaca_sip_end_utc(realtime).astimezone(MARKET_TZ))
+    if end_dt <= start_dt:
+        return {}
+    out: dict[str, dict[str, float]] = {}
+    for sym, bars in _ext_bars_request(symbols, start_dt.isoformat(), end_dt.isoformat()).items():
+        if not bars:
+            continue
+        vol = sum(float(b.get("v", 0) or 0) for b in bars)
+        if vol <= 0:
+            continue
+        lows = [float(b.get("l", 0) or 0) for b in bars if float(b.get("l", 0) or 0) > 0]
+        big = max(bars, key=lambda b: float(b.get("v", 0) or 0))
+        out[sym] = {"vol": vol, "open": float(bars[0].get("o", 0) or 0),
+                    "close": float(bars[-1].get("c", 0) or 0),
+                    "high": max(float(b.get("h", 0) or 0) for b in bars),
+                    "low": min(lows) if lows else float(bars[-1].get("c", 0) or 0),
+                    "bars": float(len(bars)),
+                    # самая крупная минута и сколько в ней сделок — для пометки «блок»
+                    "big_v": float(big.get("v", 0) or 0), "big_n": float(big.get("n", 0) or 0)}
+    return out
+
+
+def _pm_surge(pm_today: dict[str, float], pm_hist: list[float],
+              cfg: ScanConfig) -> tuple[float, float, float, float, float] | None:
+    """Порог БЕЗ дневных свечей: цена, деньги и кратность к максимуму прошлых дней.
+    → (vol, px, floor, base, surge) или None. Отдельно, чтобы дневки качать только
+    прошедшим порог."""
+    if not pm_today:
+        return None
+    vol = float(pm_today.get("vol") or 0)
+    px = float(pm_today.get("close") or 0)
+    if vol <= 0 or px <= 0 or px < cfg.min_price or px > cfg.max_price:
+        return None
+    if px * vol < cfg.pm_min_dollar:
+        return None
+    # Пол базы в ДЕНЬГАХ: у бумаги, где раньше сессии почти не было, любое оживление
+    # дало бы кратность в сотни раз — деление на почти ноль.
+    floor = PM_BASE_FLOOR_DOLLARS / max(px, 0.01)
+    base = max(max(pm_hist) if pm_hist else 0.0, floor)
+    surge = vol / base
+    if surge < cfg.pm_mult:
+        return None
+    return vol, px, floor, base, surge
+
+
+def detect_offsession(
+    info: dict[str, Any],
+    pm_today: dict[str, float],
+    pm_hist: list[float],
+    cfg: ScanConfig,
+    ddf: pd.DataFrame | None = None,
+    day: date | None = None,
+    n_days: int = 0,
+    kind: str = "pre",
+    realtime: bool = True,
+) -> dict[str, Any] | None:
+    """Бумага всю неделю жила в своей норме, а СЕЙЧАС вне основной сессии в неё зашёл
+    объём. База — САМЫЙ ГРОМКИЙ такой же сеанс за прошлые N торговых дней (не среднее):
+    если всплеск на неделе уже был, планка поднята, и повтор того же уровня — не сигнал.
+
+    Дневные режимы это пропускают: они сравнивают ДЕНЬ с ДНЯМИ, а постмаркет и премаркет
+    внутри дневной свечи растворяются. Замер в PULSE: 54 бумаги с заметной активностью
+    вне сессии, дневные режимы нашли 2."""
+    surge_info = _pm_surge(pm_today, pm_hist, cfg)
+    if surge_info is None:
+        return None
+    vol, px, floor, base, surge = surge_info
+    post = kind == "post"
+    # ХОД. Премаркет — от ВЧЕРАШНЕГО закрытия (так считают гэп все терминалы).
+    # Постмаркет — от закрытия ЭТОЙ ЖЕ сессии: дневная свеча Alpaca закрывается ценой
+    # аукциона закрытия, вечерние сделки в неё не входят.
+    o = float(pm_today.get("open") or px)
+    session_day = day or now_et().date()
+    ref = 0.0
+    if ddf is not None and len(ddf):
+        for ts, close in zip(reversed(list(ddf.index)), reversed([float(x) for x in ddf["Close"]])):
+            if (ts.date() <= session_day if post else ts.date() < session_day) and close > 0:
+                ref = close
+                break
+    if ref <= 0:
+        ref = o                            # дневки не приехали — от открытия сессии
+    move = (px - ref) / ref * 100.0 if ref > 0 else 0.0
+    # Полный ход с хвостом: сходила на +40% и вернулась к +5% — эти 40% уже прошли.
+    hi = float(pm_today.get("high") or px)
+    lo = float(pm_today.get("low") or px)
+    run = max(abs(hi - ref), abs(lo - ref)) / ref * 100.0 if ref > 0 else abs(move)
+    run = max(run, abs(move))
+    if cfg.pm_use_max_move and run > cfg.pm_max_move_pct:
+        return None
+    days_with = sum(1 for v in pm_hist if v > 0)
+    arrow = "↑" if move > 0.3 else ("↓" if move < -0.3 else "→")
+    real_base = max(pm_hist) if pm_hist else 0.0
+    n = int(n_days or cfg.pm_days)
+    far = (hi - ref) if abs(hi - ref) >= abs(lo - ref) else (lo - ref)
+    ext = far / ref * 100.0 if ref > 0 else move
+    tail = f" (ходила до {ext:+.0f}%)" if run - abs(move) >= 3.0 else ""
+    name, name_gen = ("Постмаркет", "постмаркета") if post else ("Премаркет", "премаркета")
+    if real_base < floor:
+        label = (f"{name} {arrow} {vol:,.0f} акций — а за {n} торг. дн. до этого "
+                 f"{name_gen} ПОЧТИ НЕ БЫЛО · цена {move:+.1f}%{tail}").replace(",", " ")
+    else:
+        label = (f"{name} {arrow} ×{surge:.0f} к максимуму за {n} торг. дн. "
+                 f"({vol:,.0f} против {base:,.0f}) · цена {move:+.1f}%{tail}").replace(",", " ")
+    # ОДНА КРУПНАЯ СДЕЛКА: блок в 1–2 принта даёт объём без всякой новости (EMPD 20.11 —
+    # один принт на миллион акций = 99.8% премаркета, цена 0.0%). Не отсекаем, помечаем.
+    big_v, big_n = float(pm_today.get("big_v") or 0), int(pm_today.get("big_n") or 0)
+    block = 0 < big_n <= 2 and big_v >= 0.5 * vol
+    if block:
+        label += f" · ⚠ блок: {big_n} сделк{'а' if big_n == 1 else 'и'} = {big_v / vol:.0%} объёма"
+    score = int(round(min(45.0, max(0.0, (math.log10(max(px * vol, 1.0)) - 4.0) * 15.0))
+                      + min(45.0, max(0.0, math.log10(max(surge, 1.0)) * 30.0))
+                      + min(10.0, abs(move))))
+
+    # ДНЕВНОЙ ГРАФИК. До 9:30 сегодняшней дневной свечи ещё нет — дорисовываем её из
+    # премаркета (открытие 4:00, хай/лой премаркета, текущая цена), иначе график обвёл
+    # бы вчерашнюю свечу как «сегодня». Только для картинки: ход и балл выше — по
+    # настоящим дневкам. В постмаркете свеча сессии уже есть.
+    cdf = ddf
+    if (not post and ddf is not None and len(ddf) and ddf.index[-1].date() < session_day
+            and o > 0 and hi > 0 and lo > 0):
+        ts = pd.Timestamp(session_day)
+        if getattr(ddf.index, "tz", None) is not None:
+            ts = ts.tz_localize(ddf.index.tz)
+        today_row = pd.DataFrame({"Open": [o], "High": [max(hi, px)], "Low": [min(lo, px)],
+                                  "Close": [px], "Volume": [vol]}, index=[ts])
+        cdf = pd.concat([ddf[["Open", "High", "Low", "Close", "Volume"]], today_row])
+        cdf.attrs["source"] = ddf.attrs.get("source", "")
+    chart_payload: dict[str, Any] = {}
+    if cdf is not None and len(cdf) >= 5:
+        band_n = min(20, len(cdf) - 2)
+        band = cdf.iloc[-(band_n + 1):-1]
+        band_low = float(band["Low"].min()) if len(band) else None
+        band_high = float(band["High"].max()) if len(band) else None
+        chart_payload = pattern_chart_payload(
+            cdf,
+            band_n,
+            band_low,
+            band_high,
+            f"канал {band_n} дн.",
+            visible_candles=min(CHART_VISIBLE_CANDLES, len(cdf)),
+            band_days=band_n,
+            timeframe="D",
+        )
+    sess = "постмаркет" if post else "премаркет"
+    return {
+        "_sig": SIG_OFFSESSION,
+        "_scanner": SCANNER_OFFSESSION,
+        "_session_key": ext_session_key(kind, session_day),
+        "_ext_kind": kind,
+        "_short_label": f"{'Пост' if post else 'Пре'} {arrow}" + (" · блок" if block else ""),
+        "_rvol": surge,
+        "_score": score,
+        "_move_pct": move,
+        "_pm_nobase": real_base < floor,
+        "_pm_block": block,
+        "_pm_days": days_with,
+        "_chart_payload": chart_payload,
+        "Тикер": info["ticker"],
+        "Название": (info.get("name") or "")[:34],
+        "Биржа": info.get("exchange", ""),
+        "Сигнал": label,
+        "Вне сессии": label,
+        "Сессия": f"{sess} {session_day:%d.%m}",
+        "Цена": round(px, 4),
+        "Выход %": f"{move:+.1f}%",
+        "Ход вне сессии": f"{move:+.1f}%{tail}",
+        "Объём ×": round(surge, 2),
+        "Объём": int(vol),
+        "Макс. прошлых": int(real_base),
+        "Долларовый объём": int(px * vol),
+        "Капитализация": info.get("market_cap") or 0,
+        "Балл": score,
+        "Источник": f"{alpaca_mode_label(realtime)} 1Min · {sess}",
+        "Время": now_et_str(),
+    }
+
+
+def scan_offsession(
+    ticker_infos: list[dict[str, Any]],
+    cfg: ScanConfig,
+    alpaca_realtime: bool,
+    progress_box: Any,
+    status_box: Any,
+    table_box: Any,
+    send_alerts: bool,
+) -> list[dict[str, Any]]:
+    """Скан «Вне сессии»: история прошлых таких же сессий (память) + текущая (живая)."""
+    scan_started_at = now_et()
+    st.session_state.stats = {"checked": 0, "signals": 0}
+    st.session_state.scan_errors = []
+    kind, day, state, msg = ext_target(cfg.pm_force)
+    # Что именно сканировали — главный поток по этому решает, держать ли итог.
+    st.session_state.ext_last_target = (kind, day.isoformat(), state, scan_started_at)
+    sess = "постмаркет" if kind == "post" else "премаркет"
+
+    def finish(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        st.session_state.last_scan_elapsed = format_elapsed_since(scan_started_at)
+        st.session_state.last_scan_seconds = elapsed_seconds_since(scan_started_at)
+        return sort_results(rows)
+
+    if state == "regular":
+        # Сообщение о дневной паузе уже стоит над кнопками — здесь не повторяем.
+        return finish([])
+    if not (ALPACA_KEY and ALPACA_SECRET):
+        st.error("Режим «Вне сессии» работает только на минутках Alpaca SIP — нужны "
+                 "ALPACA_KEY и ALPACA_SECRET в secrets.")
+        return finish([])
+
+    dismissed = active_dismissed_tickers()
+    infos = [item for item in ticker_infos
+             if normalize_ticker_id(item.get("ticker")) not in dismissed]
+    info_by = {str(item["ticker"]).upper(): item for item in infos}
+    syms = list(info_by)
+    if not syms:
+        status_box.caption("В этой пачке все тикеры скрыты на 7 часов.")
+        return finish([])
+
+    # Торговые дни для базы — по свечам SPY: календарь одинаков для всех бумаг, а у
+    # свежего листинга или тонкой бумаги в свечах бывают дыры.
+    probe = fetch_alpaca_sip_batch(("SPY",), 20, alpaca_realtime).get("SPY")
+    if probe is None or len(probe) < cfg.pm_days + 1:
+        remember_error(f"{sess}: не удалось определить торговые дни (свечи SPY не пришли)")
+        st.error("Не удалось определить торговые дни — повтори через минуту.")
+        return finish([])
+    dates = [ts.date() for ts in probe.index]
+    # Что это за сессия (задним числом / итог) — уже сказано над кнопками, не повторяем.
+    # База — последние N ТОРГОВЫХ дней СТРОГО ДО дня сессии.
+    prev = tuple([d for d in dates if d < day][-cfg.pm_days:])
+    if len(prev) < cfg.pm_days:
+        st.warning(f"История короче {cfg.pm_days} дней — сравниваю по {len(prev)}.")
+    if not prev:
+        st.error("Нет истории для сравнения.")
+        return finish([])
+
+    hist: dict[str, list[float]] = {}
+    today_pm: dict[str, dict[str, float]] = {}
+    chunk_list = list(chunks(syms, OFFSESSION_CHUNK))
+    done = 0
+    for idx, chunk in enumerate(chunk_list, start=1):
+        status_box.caption(
+            f"{sess.capitalize()}: история {len(prev)} дн. + текущая сессия · "
+            f"пачка {idx}/{len(chunk_list)}{elapsed_scan_suffix(scan_started_at)}"
+        )
+        try:
+            for sym, vols in fetch_ext_history(tuple(chunk), prev, kind,
+                                               session=ext_session_key(kind, day)).items():
+                hist.setdefault(sym, []).extend(vols)
+            today_pm.update(fetch_ext_today(tuple(chunk), day, kind, alpaca_realtime))
+        except Exception as exc:
+            LOGGER.warning("off-session chunk failed: %s", exc)
+            remember_error(f"{sess}: {exc}")
+        done += len(chunk)
+        st.session_state.stats["checked"] = done
+        progress_box.progress(min(0.85, 0.85 * done / max(1, len(syms))))
+
+    # Дневные свечи — для графика и хода. Качаем ТОЛЬКО прошедшим порог: сам порог
+    # дневок не читает, выдача та же, а запросов — единицы вместо сотен.
+    cand = [s for s, pm in today_pm.items()
+            if s in info_by and _pm_surge(pm, hist.get(s) or [], cfg) is not None]
+    status_box.caption(f"Дневные свечи для {len(cand)} бумаг{elapsed_scan_suffix(scan_started_at)}")
+    daily: dict[str, pd.DataFrame] = {}
+    for chunk in chunks(cand, 100):
+        try:
+            # min_bars=1: даже у бумаги с парой дней истории есть вчерашнее закрытие —
+            # от него и считается ход, как в PULSE (иначе ход шёл бы от первой сделки сессии).
+            got = fetch_alpaca_sip_batch(tuple(chunk), 5, alpaca_realtime, min_bars=1)
+            daily.update(got)
+            if chunk and not got:
+                remember_error(f"дневные свечи не пришли для {len(chunk)} бумаг — ход для них "
+                               "считается от первой сделки сессии")
+        except Exception as exc:
+            remember_error(f"дневные: {exc}")
+
+    alerts_on = bool(send_alerts and state == "active")
+    hits: list[dict[str, Any]] = []
+    for sym in cand:
+        try:
+            row = detect_offsession(info_by[sym], today_pm[sym], hist.get(sym) or [], cfg,
+                                    daily.get(sym), day=day, n_days=len(prev), kind=kind,
+                                    realtime=alpaca_realtime)
+        except Exception as exc:
+            LOGGER.exception("Off-session detect failed for %s", sym)
+            remember_error(f"{sym}: {exc}")
+            row = None
+        if not row:
+            continue
+        hits.append(row)
+        st.session_state.stats["signals"] = len(hits)
+        if len(hits) <= 3 or len(hits) % 10 == 0:
+            table_box.dataframe(
+                styled_display_frame(display_frame(sort_results(hits))),
+                width="stretch",
+                hide_index=True,
+                column_config=display_column_config(),
+            )
+        # Telegram — только пока сессия ИДЁТ. Итог ночью или премаркет задним числом —
+        # это прошлое, слать его в телефон как живой сигнал нельзя.
+        if alerts_on:
+            notify_signal(row)
+    progress_box.progress(1.0)
+    return finish(hits)
+
+
 # ── TELEGRAM ──────────────────────────────────────────────────────
 def send_telegram(message: str) -> bool:
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
@@ -4068,18 +4935,50 @@ def send_telegram(message: str) -> bool:
         return False
 
 
+@st.cache_resource(show_spinner=False)
+def telegram_sent_store() -> dict[str, Any]:
+    """Что уже ушло в Telegram — одна память на всё приложение, а не на вкладку.
+    Раньше память жила в сессии браузера: телефон погас, сессия пересоздалась, алерты
+    включили снова — и те же сигналы приходили второй раз."""
+    return {"lock": threading.Lock(), "keys": {}}
+
+
 def notification_key(row: dict[str, Any]) -> str:
-    return f"{now_et().date().isoformat()}:{row.get('_scanner', '')}:{row['Тикер']}:{row.get('_sig') or row.get('Сигнал', '')}"
+    # Период — дата СВЕЧИ сигнала, а не сегодняшняя дата: иначе в выходные пятничные
+    # сигналы (фильтр свежести пропускает бар до 5 дней) приходили бы снова как новые.
+    # «Вне сессии»: раз за СЕССИЮ — иначе после полуночи тот же постмаркет ушёл бы
+    # в телефон второй раз.
+    period = str(row.get("_session_key") or row.get("_bar_date") or now_et().date().isoformat())
+    return f"{period}:{row.get('_scanner', '')}:{row['Тикер']}:{row.get('_sig') or row.get('Сигнал', '')}"
 
 
 def notify_signal(row: dict[str, Any]) -> None:
     """Один Telegram-сигнал в день; помечаем только после успешной отправки."""
     notified = st.session_state.setdefault("notified_signals", set())
+    store = telegram_sent_store()
     key = notification_key(row)
     if key in notified:
         return
+    # Ключ ЗАНИМАЕМ до отправки, под замком. Раньше проверка и запись были разнесены
+    # отправкой: телефон и Mac, сканирующие в одну секунду (тики выровнены по 16:05 /
+    # 4:00), оба успевали пройти проверку — и приходило два одинаковых сообщения.
+    claimed_at = now_et()
+    with store["lock"]:
+        if key in store["keys"]:
+            notified.add(key)
+            return
+        store["keys"][key] = claimed_at
     if send_telegram(telegram_signal_message(row)):
         notified.add(key)
+        with store["lock"]:
+            for old_key, old_at in list(store["keys"].items()):
+                if (claimed_at - old_at).total_seconds() > 5 * 24 * 3600:
+                    store["keys"].pop(old_key, None)
+    else:
+        # Не ушло — освобождаем ключ, следующий скан попробует снова.
+        with store["lock"]:
+            if store["keys"].get(key) == claimed_at:
+                store["keys"].pop(key, None)
 
 
 def telegram_signal_message(row: dict[str, Any]) -> str:
@@ -4087,10 +4986,20 @@ def telegram_signal_message(row: dict[str, Any]) -> str:
     ticker = html.escape(ticker)
     rvol = safe_float(row.get("_rvol") or row.get("Объём ×"))
     move_pct = safe_float(row.get("_move_pct"))
+    if str(row.get("_sig", "")) == SIG_OFFSESSION:
+        # Как в PULSE: тикер · во сколько вырос объём · ход. «≥×» — сессии раньше почти
+        # не было, кратность считана от пола базы и на деле ещё больше.
+        session = "ПОСТ" if row.get("_ext_kind") == "post" else "ПРЕ"
+        x_sign = "≥×" if row.get("_pm_nobase") else "×"
+        block = " блок" if row.get("_pm_block") else ""
+        return f"{ticker} {session} {x_sign}{rvol:.1f} {move_pct:+.1f}%{block}"
     if str(row.get("_sig", "")) == SIG_DOWN_OPT:
-        yesterday = str(row.get("Вчера %") or "")
+        # Раньше читалось поле «Вчера %», которого в строке нет: после «вчера» всегда
+        # было пусто, а «сегодня» на деле было ходом от открытия. Пишем как есть.
+        vs_prev = str(row.get("К вчера %") or "").strip()
+        vs_prev_part = f" · к вчера {vs_prev}" if vs_prev else ""
         options_note = " опционы ok" if row.get("Опционы") else ""
-        return f"{ticker} вчера {yesterday} сегодня {move_pct:+.1f}%{options_note}"
+        return f"{ticker} от открытия {move_pct:+.1f}%{vs_prev_part}{options_note}"
     if rvol <= 0:
         return f"{ticker} 0.00x +0%"
     return f"{ticker} {rvol:.2f}x {move_pct:+.1f}%"
@@ -4105,6 +5014,9 @@ def result_key(row: dict[str, Any]) -> tuple[str, str, str]:
     прогоне. На старых строках из session_state кода может не быть — тогда
     откатываемся на подпись, чтобы ключ остался определённым."""
     code = str(row.get("_sig") or row.get("Сигнал", ""))
+    # «Вне сессии»: вечерняя и утренняя находка одного тикера — разные события.
+    if row.get("_session_key"):
+        code = f"{code}@{row.get('_session_key')}"
     return str(row.get("_scanner", "")), str(row.get("Тикер", "")), code
 
 
@@ -4227,12 +5139,22 @@ def dismiss_ticker(ticker: Any) -> str:
         st.session_state.ai_gallery_focus_tickers = [
             ticker for ticker in focused if normalize_ticker_id(ticker) != symbol
         ]
-    control_symbol = re.sub(r"[^A-Za-z0-9_]+", "_", symbol).strip("_")
+    # Удаляем ТОЛЬКО переключатели этого тикера. Раньше искался кусок «_PLUS_» в любом
+    # месте ключа, а коды режима сами содержат PLUS, BASE, RVOL, TODAY, OPTIONS — скрытие
+    # PLUS сбрасывало «Выбрать» и «Разобрать» у всех карточек «Взрыв из базы + RVOL».
+    # Ключ карточки = префикс + ticker_ai_key_base(строки) (+ «_2», «_3» у дублей).
+    own_bases = {
+        ticker_ai_key_base(row)
+        for row in (st.session_state.get("results") or [])
+        if isinstance(row, dict) and normalize_ticker_id(row.get("Тикер")) == symbol
+    }
+    own_pattern = re.compile(
+        r"^(?:analyze_ticker_|refresh_ticker_ai_|select_ticker_ai_)(?:"
+        + "|".join(re.escape(base) for base in own_bases or {"\0"})
+        + r")(?:_\d+)?$"
+    )
     for state_key in list(st.session_state.keys()):
-        state_key_text = str(state_key)
-        if state_key_text.startswith(("analyze_ticker_", "refresh_ticker_ai_", "select_ticker_ai_")) and (
-            f"_{control_symbol}_" in f"_{state_key_text}_"
-        ):
+        if own_bases and own_pattern.match(str(state_key)):
             del st.session_state[state_key]
     return symbol
 
@@ -4306,6 +5228,12 @@ def merge_results(new_rows: list[dict[str, Any]], old_rows: list[dict[str, Any]]
     for row in new_rows:
         merged[result_key(row)] = row
     ranked = sort_results(list(merged.values()))
+    # Скрытые крестиком бумаги не должны занимать места графиков: раньше после ~12
+    # скрытий галерея таяла до пустой, хотя в таблице оставались десятки находок.
+    ranked = (
+        [row for row in ranked if not is_ticker_dismissed(row.get("Тикер"))]
+        + [row for row in ranked if is_ticker_dismissed(row.get("Тикер"))]
+    )
     return compact_result_chart_payloads(ranked)
 
 
@@ -4320,6 +5248,8 @@ def result_matches_active_patterns(row: dict[str, Any], cfg: ScanConfig) -> bool
         return signal_code in {SIG_COMBO, SIG_BASE, SIG_RVOL}
     if cfg.scanner_mode == SCANNER_DOWN_OPT:
         return signal_code == SIG_DOWN_OPT
+    if cfg.scanner_mode == SCANNER_OFFSESSION:
+        return signal_code == SIG_OFFSESSION
     return False
 
 
@@ -4343,6 +5273,13 @@ def filter_results_for_config(
 ) -> list[dict[str, Any]]:
     active_rows = [row for row in rows if isinstance(row, dict) and result_matches_active_patterns(row, cfg)]
     active_rows = [row for row in active_rows if result_matches_data_mode(row, data_source, alpaca_realtime)]
+    if cfg.scanner_mode == SCANNER_OFFSESSION:
+        # Только находки ТЕКУЩЕЙ сессии: в 4:00 вчерашний постмаркет уходит, в 16:05 —
+        # утренний премаркет. Днём (9:30–16:05) висит итог утреннего премаркета,
+        # ночью — итог вечернего постмаркета, как в PULSE.
+        kind, day, _state, _msg = ext_target(cfg.pm_force)
+        current = ext_session_key(kind, day)
+        active_rows = [row for row in active_rows if row.get("_session_key") == current]
     return filter_dismissed_results(active_rows) if hide_dismissed else active_rows
 
 
@@ -4372,7 +5309,9 @@ def format_rw_cell(value: Any) -> str:
         number = float(value)
     except (TypeError, ValueError):
         return ""
-    return f"{number:,.1f}×".replace(",", ".")
+    # Тысячи — пробелом. Раньше запятая менялась на точку, и вне сессии, где кратность
+    # бывает за тысячу, выходило «1.155.5×» — не прочесть.
+    return f"{number:,.1f}×".replace(",", " ")
 
 
 def format_percent_cell(value: Any) -> str:
@@ -4413,6 +5352,8 @@ def format_market_cap_cell(value: Any) -> str:
 
 def format_signal_cell(row: pd.Series) -> str:
     sig = str(row.get("_sig", ""))
+    if sig == SIG_OFFSESSION and str(row.get("_short_label") or "").strip():
+        return str(row.get("_short_label"))
     if sig in SIGNAL_SHORT_LABELS:
         return SIGNAL_SHORT_LABELS[sig]
     raw = str(row.get("Сигнал", ""))
@@ -4488,6 +5429,24 @@ def display_column_config() -> dict[str, Any]:
             width="medium",
             help=f"Сколько активных call и put найдено с экспирацией в ближайшие {OPT_EXPIRY_WINDOW_DAYS} дней.",
         ),
+        "Сессия": st.column_config.TextColumn(
+            "Сессия",
+            width="small",
+            help="Какая сессия вне основных торгов найдена: постмаркет (16:05–20:00 ET) или "
+                 "премаркет (4:00–9:30 ET) и её дата.",
+        ),
+        "Ход вне сессии": st.column_config.TextColumn(
+            "Ход вне сессии",
+            width="small",
+            help="Цена в сессии против последнего закрытия: вечером — сегодняшнего, утром — "
+                 "вчерашнего. В скобках — самый далёкий край, если бумага туда сходила.",
+        ),
+        "Макс. прошлых": st.column_config.TextColumn(
+            "Макс. прошлых",
+            width="small",
+            help="Самый большой объём такой же сессии за прошлые N торговых дней — база, "
+                 "к которой считается кратность.",
+        ),
         "Время": st.column_config.TextColumn("Время", width="small"),
     }
 
@@ -4529,9 +5488,12 @@ def display_frame(rows: list[dict[str, Any]], include_chart: bool = True) -> pd.
         frame["Долларовый объём"] = pd.to_numeric(frame["Долларовый объём"], errors="coerce").astype("Int64")
     if "Капитализация" in frame.columns:
         frame["Капитализация"] = pd.to_numeric(frame["Капитализация"], errors="coerce").astype("Int64")
+    if "Макс. прошлых" in frame.columns:
+        frame["Макс. прошлых"] = pd.to_numeric(frame["Макс. прошлых"], errors="coerce").astype("Int64")
     if not include_chart and "График" in display_cols:
         display_cols = [col for col in display_cols if col != "График"]
-    option_cols = [col for col in ("Дата свечи", "От открытия %", "Гэп сегодня", "К вчера %",
+    option_cols = [col for col in ("Сессия", "Ход вне сессии", "Макс. прошлых",
+                                   "Дата свечи", "От открытия %", "Гэп сегодня", "К вчера %",
                                    "Вчера был", "Закрытие дня", "Объём к вчера", "Шорт", "Опционы")
                    if col in frame.columns]
     if option_cols:
@@ -4548,6 +5510,7 @@ def styled_display_frame(frame: pd.DataFrame) -> pd.io.formats.style.Styler:
         "Объём": lambda value: spaced_number(value),
         "Долларовый объём": lambda value: spaced_number(value, "$"),
         "Капитализация": lambda value: spaced_number(value, "$"),
+        "Макс. прошлых": lambda value: spaced_number(value) or "почти не было",
     }
     active_formatters = {col: fmt for col, fmt in formatters.items() if col in frame.columns}
     return frame.style.format(active_formatters)
@@ -4795,6 +5758,21 @@ def ai_technical_facts(row: dict[str, Any], volume_lookback: int = 10) -> list[s
         f"тренд MA5/MA10/MA20={trend}",
         f"объём к максимуму предыдущих {lookback}={volume_vs_prior_max:.2f}x",
     ]
+    if str(row.get("_sig") or "") == SIG_OFFSESSION:
+        # Объём сессии вне торгов в дневные свечи не входит. Без этой оговорки модель
+        # видела «объём к максимуму предыдущих 10=0.05x» рядом с «RVOL ×17» и могла
+        # решить, что объёма нет.
+        if row.get("_ext_kind") == "pre":
+            facts.append(
+                "ВАЖНО: последняя дневная свеча — НЕПОЛНАЯ, дорисована из премаркета "
+                "(в ней только объём премаркета); её объём с прошлыми днями не сравнивать, "
+                "всплеск вне сессии — в полях RVOL и «Вне сессии»"
+            )
+        else:
+            facts.append(
+                "ВАЖНО: дневные свечи — это основная сессия; постмаркет в них НЕ входит, "
+                "его всплеск — в полях RVOL и «Вне сессии»"
+            )
     if len(closes) >= 20 and ma20 > 0:
         ma20_extension = (latest["Close"] - ma20) / ma20 * 100
         facts.append(f"растяжение от MA20={ma20_extension:+.1f}%")
@@ -4876,7 +5854,40 @@ def ai_intraday_facts(row: dict[str, Any]) -> list[str]:
     # Главный вопрос при проверке перед закрытием (15:30–16:00 ET): удержали цену
     # к концу дня или раздали. Раньше самый длинный взгляд был 15 минут — этого мало,
     # чтобы увидеть, куда идёт последний час.
+    # ТОЛЬКО ОДИН ДЕНЬ и честная подпись окна. Загружено 120 (или 500) минуток, и
+    # «основная сессия» раньше склеивала куски РАЗНЫХ дней (тонкая бумага: вчерашний
+    # вечер + сегодняшнее утро), а подписывалась «сессией», «днём» и «от открытия»,
+    # хотя открытие в окно часто не попадает. Теперь берём бары основной сессии одного
+    # дня — дня последнего такого бара — и говорим, какое это окно на самом деле.
+    def _et_stamp(item: dict[str, Any]) -> Any:
+        try:
+            ts = pd.Timestamp(item.get("Timestamp"))
+            if ts.tzinfo is None:
+                ts = ts.tz_localize("UTC")
+            return ts.tz_convert(MARKET_TZ)
+        except Exception:
+            return None
+
     regular = [item for item in minute_rows if not item.get("Extended")]
+    last_regular_et = _et_stamp(regular[-1]) if regular else None
+    if last_regular_et is not None:
+        regular = [
+            item for item in regular
+            if (item_et := _et_stamp(item)) is not None and item_et.date() == last_regular_et.date()
+        ]
+    window_partial = True
+    if len(regular) >= 10:
+        first_et = _et_stamp(regular[0])
+        last_et = _et_stamp(regular[-1])
+        if first_et is not None and last_et is not None:
+            window_partial = (first_et.hour * 60 + first_et.minute) > 9 * 60 + 35
+            facts.append(
+                f"окно минуток основной сессии={last_et:%d.%m} {first_et:%H:%M}–{last_et:%H:%M} ET"
+                + (" (неполное: открытие в загруженные бары не попало, «день» ниже = это окно)"
+                   if window_partial else "")
+            )
+    vol_phrase = "объёма окна" if window_partial else "дневного объёма"
+    turnover_phrase = "оборота окна" if window_partial else "дневного оборота"
     if len(regular) >= 10:
         r_closes = [safe_float(i.get("Close")) for i in regular]
         r_highs = [safe_float(i.get("High")) for i in regular]
@@ -4914,14 +5925,17 @@ def ai_intraday_facts(row: dict[str, Any]) -> list[str]:
         if top_v > 0:
             share = top_v / total_r * 100
             med_v = sorted(r_vols)[len(r_vols) // 2]
-            stamp = str(regular[top_i].get("Timestamp") or "")[11:16] or "?"
+            # Метка свечи хранится в UTC — без перевода «15:45» превращалось в «20:45»,
+            # и разбор думал, что всплеск был после закрытия.
+            top_et = _et_stamp(regular[top_i])
+            stamp = f"{top_et:%H:%M} ET" if top_et is not None else "?"
             line = (f"самая громкая минута={format_int_cell(top_v)} акций в {stamp}, "
-                    f"{share:.1f}% всего дневного объёма за одну минуту")
+                    f"{share:.1f}% всего {vol_phrase} за одну минуту")
             if med_v > 0:
                 line += f" (обычная минута {format_int_cell(med_v)}, x{top_v / med_v:.0f})"
             facts.append(line)
             if share >= 5:
-                facts.append("ВНИМАНИЕ: одна минута дала 5%+ дневного оборота — дневной "
+                facts.append(f"ВНИМАНИЕ: одна минута дала 5%+ {turnover_phrase} — дневной "
                              "RVOL такой всплеск НЕ показывает, он усредняет его по дню; "
                              "событие произошло в конкретную минуту")
 
@@ -4954,10 +5968,14 @@ def ai_intraday_facts(row: dict[str, Any]) -> list[str]:
                     + ("(ПИК)" if c is peak else "")
                     for c in chunks
                 )
-                facts.append(f"форма дня по получасам от открытия={shape}")
+                shape_label = (
+                    "форма окна по получасам от его начала" if window_partial
+                    else "форма дня по получасам от открытия"
+                )
+                facts.append(f"{shape_label}={shape}")
                 peak_move = ai_change_pct(peak["close"], peak["open"])
                 facts.append(
-                    f"пик объёма={peak['share']:.0f}% дневного объёма, цена в нём "
+                    f"пик объёма={peak['share']:.0f}% {vol_phrase}, цена в нём "
                     f"{peak_move:+.1f}% — "
                     + ("деньги ЗАХОДИЛИ" if peak_move > 0 else "РАЗДАЧА в пик")
                 )
@@ -4977,6 +5995,8 @@ def ai_volume_lookback_for_row(row: dict[str, Any], cfg: ScanConfig | None) -> i
         return max(int(cfg.base_impulse_days), int(cfg.rvol_avg_days))
     if signal == SIG_DOWN_OPT:
         return DOWN_OPT_VOLUME_DAYS
+    if signal == SIG_OFFSESSION:
+        return 10
     if signal == SIG_BASE:
         return cfg.base_impulse_days
     if signal == SIG_RVOL:
@@ -5019,6 +6039,8 @@ def ai_context_lines_from_rows(
         parts.extend(ai_technical_facts(row, ai_volume_lookback_for_row(row, cfg)))
         parts.extend(ai_intraday_facts(row))
         for label in (
+            "Вне сессии",
+            "Сессия",
             "От открытия %",
             "К вчера %",
             "Вчера был",
@@ -5100,15 +6122,22 @@ def ai_ticker_analysis_needs_run(
     signature: str,
     force_refresh: bool = False,
 ) -> bool:
+    """Запускать ли ПЛАТНЫЙ разбор сам, без нажатия кнопки.
+
+    Только когда разбора ещё нет. Раньше готовый разбор перезапускался сам, как только
+    менялась подпись — а в подписи живут минутные факты (движение 5м/15м, время
+    последней свечи), и они меняются каждую минуту. Включённый тумблер «Разобрать»
+    гонял Grok + DeepSeek по кругу на каждой перерисовке, пока бумага торгуется, а
+    предупреждения «разбор устарел — нажми «Обновить AI-разбор»» не показывались
+    никогда: до них дело не доходило. Теперь устаревший разбор остаётся на экране с
+    этим предупреждением, а новый идёт только по кнопке «Обновить AI-разбор».
+    Ошибка тоже не перезапускается сама — иначе сбой провайдера давал бы платный
+    повтор на каждую перерисовку."""
     if force_refresh:
         return True
     if isinstance(cached_result, dict) and cached_result.get("final"):
-        return bool(
-            cached_result.get("signature") != signature
-            or cached_result.get("deepseek_participated") is not True
-            or ai_analysis_cache_status(cached_result, signature) != "current"
-        )
-    if isinstance(cached_error, dict) and cached_error.get("signature") == signature:
+        return False
+    if isinstance(cached_error, dict):
         return False
     return True
 
@@ -8355,11 +9384,18 @@ def render_ai_analysis_panel(
 
 def render_results_summary(rows: list[dict[str, Any]]) -> None:
     count = len(rows)
-    best_rvol = max((safe_float(row.get("_rvol")) for row in rows), default=0.0)
+    # Строки «вне сессии» без базы (раньше сессии почти не было) в «лучший RVOL» не
+    # берём: их кратность посчитана от пола базы, это не настоящее «во сколько раз».
+    best_rvol = max(
+        (safe_float(row.get("_rvol")) for row in rows if not row.get("_pm_nobase")),
+        default=0.0,
+    )
     total_dollar_volume = sum(safe_float(row.get("Долларовый объём")) for row in rows)
-    latest_time = str(rows[0].get("Время", now_et_str())) if rows else now_et_str()
+    # Самое свежее время среди строк (формат «ЧЧ:ММ:СС ET» сортируется как строка).
+    # Раньше бралось время самой объёмной строки — старой, и казалось, что скан стоит.
+    latest_time = max((str(row.get("Время") or "") for row in rows), default="") or now_et_str()
     count_parts = []
-    for code in (SIG_COMBO, SIG_DOWN_OPT, SIG_BASE, SIG_RVOL):
+    for code in (SIG_COMBO, SIG_DOWN_OPT, SIG_OFFSESSION, SIG_BASE, SIG_RVOL):
         signal_count = sum(1 for row in rows if str(row.get("_sig", "")) == code)
         if signal_count:
             count_parts.append(f"{SIGNAL_SHORT_LABELS.get(code, code)} {signal_count}")
@@ -8373,7 +9409,7 @@ def render_results_summary(rows: list[dict[str, Any]]) -> None:
             </div>
             <div class="base-results-stats">
                 {chip("Найдено", count, "blue")}
-                {chip("Лучший RVOL", format_rw_cell(best_rvol), "green")}
+                {chip("Лучший RVOL", format_rw_cell(best_rvol) if best_rvol > 0 else "—", "green")}
                 {chip("Долларовый объём", format_market_cap_cell(total_dollar_volume), "amber")}
                 {chip("Состав", signal_mix)}
                 {chip("Обновлено", latest_time)}
@@ -8466,6 +9502,11 @@ def refresh_visible_result_charts(
     seen: set[str] = set()
     for row in rows:
         ticker = normalize_ticker_id(row.get("Тикер"))
+        # «Вне сессии»: дневной график строит сам скан — с дорисованной из премаркета
+        # сегодняшней свечой и каналом базы. Общая перерисовка их бы стёрла (вчерашняя
+        # свеча снова стала бы «сегодня»), а свежий график и так приходит с каждым сканом.
+        if str(row.get("_sig") or "") == SIG_OFFSESSION:
+            continue
         if not ticker or ticker in seen:
             continue
         seen.add(ticker)
@@ -8504,7 +9545,7 @@ def refresh_visible_result_charts(
     for row in rows:
         ticker = normalize_ticker_id(row.get("Тикер"))
         bars = bars_by_ticker.get(ticker)
-        if bars is None or bars.empty:
+        if str(row.get("_sig") or "") == SIG_OFFSESSION or bars is None or bars.empty:
             refreshed_rows.append(row)
             continue
         payload = refreshed_chart_payload(row, bars)
@@ -8631,6 +9672,11 @@ def render_ticker_ai_control(
             st.warning(
                 f"AI-разбор старше {AI_ANALYSIS_CACHE_MINUTES} минут. "
                 "Нажми «Обновить AI-разбор» перед решением."
+            )
+        if cached_result.get("deepseek_participated") is not True:
+            st.warning(
+                "DeepSeek в этом разборе не участвовал (сбой или неполный ответ). "
+                "Нажми «Обновить AI-разбор», чтобы повторить."
             )
         render_ai_inline_result(cached_result)
 
@@ -8803,8 +9849,8 @@ def render_signal_gallery(
                     refreshed_by_key.get(result_key(row), row)
                     for row in st.session_state.results
                 ]
-                st.session_state.all_charts_updated_count = refreshed_count
                 if refreshed_count:
+                    st.session_state.all_charts_updated_count = refreshed_count
                     st.session_state.all_charts_updated_at = now_et_str("%H:%M:%S ET")
                     st.session_state.all_charts_refresh_error = ""
                 else:
@@ -8819,7 +9865,7 @@ def render_signal_gallery(
                 st.warning(refresh_error)
 
     minute_bars: dict[str, pd.DataFrame] = {}
-    stable_minute_rows = sort_results(
+    _minute_pool = sort_results(
         filter_results_for_config(
             st.session_state.results,
             cfg,
@@ -8827,6 +9873,13 @@ def render_signal_gallery(
             alpaca_realtime,
             hide_dismissed=False,
         )
+    )
+    # Скрытые крестиком — в конец, как в merge_results: иначе после десятка скрытых
+    # минутки грузились бы для них, а видимые карточки ниже оставались без минуток.
+    _minute_hidden = set(active_dismissed_tickers())
+    stable_minute_rows = (
+        [row for row in _minute_pool if normalize_ticker_id(row.get("Тикер")) not in _minute_hidden]
+        + [row for row in _minute_pool if normalize_ticker_id(row.get("Тикер")) in _minute_hidden]
     )[:MAX_STORED_CHART_PAYLOADS]
     minute_symbols = list(
         dict.fromkeys(
@@ -8957,12 +10010,18 @@ def render_signal_gallery(
         ticker = html.escape(str(row.get("Тикер", "")))
         company_name = html.escape(str(row.get("Название") or "").strip())
         exchange_name = html.escape(str(row.get("Биржа") or "").strip())
-        signal_text = SIGNAL_SHORT_LABELS.get(str(row.get("_sig", "")), str(row.get("Сигнал", "")))
+        if str(row.get("_sig", "")) == SIG_OFFSESSION:
+            # Полная подпись: кратность, база и ход — главное, что нужно видеть в карточке.
+            signal_text = str(row.get("Сигнал", "")) or SIGNAL_SHORT_LABELS[SIG_OFFSESSION]
+        else:
+            signal_text = SIGNAL_SHORT_LABELS.get(str(row.get("_sig", "")), str(row.get("Сигнал", "")))
         signal = html.escape(signal_text)
         identity = " · ".join(value for value in (company_name, exchange_name) if value)
         identity_line = f'<div class="desk-muted">{identity}</div>' if identity else ""
         price = html.escape(format_price_cell(row.get("Цена")))
-        rw = html.escape(format_rw_cell(row.get("_rvol")))
+        # «≥» — как в Telegram PULSE: раньше этой сессии почти не было, кратность от пола
+        # базы и на деле ещё больше.
+        rw = html.escape(("≥" if row.get("_pm_nobase") else "") + format_rw_cell(row.get("_rvol")))
         move = html.escape(format_percent_cell(row.get("_move_pct")))
         volume = html.escape(format_int_cell(row.get("Объём")))
         dollar_volume = html.escape(format_dollar_cell(row.get("Долларовый объём")))
@@ -9161,7 +10220,7 @@ with st.sidebar:
         """
         <div class="sidebar-brand">
             <div class="sidebar-brand-title">PR Screener</div>
-            <div class="sidebar-brand-subtitle">Взрыв базы + RVOL · Два дня вниз с опционами</div>
+            <div class="sidebar-brand-subtitle">Взрыв базы + RVOL · Падает сегодня · Вне сессии</div>
         </div>
         """,
         unsafe_allow_html=True,
@@ -9169,10 +10228,21 @@ with st.sidebar:
 
     st.markdown('<div class="desk-section-title">Тип скринера</div>', unsafe_allow_html=True)
     scanner_names = list(SCANNER_LABELS.values())
+    # Стартовый выбор — ПО ВРЕМЕНИ, только при первом открытии вкладки: в постмаркет и
+    # премаркет сразу открывается «Вне сессии», в остальное время — «Взрыв из базы +
+    # RVOL». Дальше выбор твой и сам не переключается (ключ виджета держит его).
+    if st.session_state.get("scanner_mode_pick") not in scanner_names:
+        try:
+            _start_active = ext_session()[2] == "active"
+        except Exception:
+            _start_active = False
+        st.session_state["scanner_mode_pick"] = SCANNER_LABELS[
+            SCANNER_OFFSESSION if _start_active else SCANNER_COMBO
+        ]
     scanner_label = st.radio(
         "Активный скринер",
         scanner_names,
-        index=0,
+        key="scanner_mode_pick",
         horizontal=False,
         help=(
             "Выбери один активный поиск. Ниже будут показаны только настройки выбранного режима."
@@ -9181,6 +10251,7 @@ with st.sidebar:
     scanner_mode = {label: code for code, label in SCANNER_LABELS.items()}[scanner_label]
     combo_active = scanner_mode == SCANNER_COMBO
     down_opt_active = scanner_mode == SCANNER_DOWN_OPT
+    offsession_active = scanner_mode == SCANNER_OFFSESSION
     st.caption(SCANNER_HELP[scanner_mode])
 
     st.markdown('<div class="desk-section-title">Данные</div>', unsafe_allow_html=True)
@@ -9220,6 +10291,12 @@ with st.sidebar:
         )
         if not (ALPACA_KEY and ALPACA_SECRET):
             st.warning("Для Alpaca SIP нужны ALPACA_KEY и ALPACA_SECRET в secrets.")
+    if offsession_active:
+        st.caption(
+            "«Вне сессии» всегда считает по минуткам Alpaca SIP: Yahoo сделок постмаркета "
+            "и премаркета не отдаёт. Свежесть свечи и дневной долларовый объём здесь не "
+            "применяются — ликвидность задаёт «Мин. $ в текущей сессии» ниже."
+        )
     if data_source == DATA_SOURCE_AUTO and yf is None:
         st.warning("yfinance не установлен: Yahoo Finance недоступен как резерв.")
 
@@ -9240,29 +10317,39 @@ with st.sidebar:
         if country_label == COUNTRY_LABELS[COUNTRY_US_ONLY]
         else COUNTRY_ALL
     )
-    max_tickers = st.slider(
-        "Акций за прогон",
-        50,
-        10000,
-        5000,
-        50,
-        help=(
-            "Ручной запуск проверит только эту пачку и остановится. "
-            f"Авто-скан будет идти по всему списку до {format_int_cell(AUTO_SCAN_MARKET_LIMIT)} акций такими пачками."
-        ),
-    )
+    if offsession_active:
+        # «Вне сессии» проверяет рынок ЦЕЛИКОМ за один прогон, как PULSE. Пачками нельзя:
+        # итог премаркета собирается к 9:28, а в 9:30 скан останавливается — хвост пачек,
+        # не успевший пройти, пропал бы из итога на весь день.
+        max_tickers = AUTO_SCAN_MARKET_LIMIT
+    else:
+        max_tickers = st.slider(
+            "Акций за прогон",
+            50,
+            10000,
+            5000,
+            50,
+            help=(
+                "Ручной запуск проверит только эту пачку и остановится. "
+                f"Авто-скан будет идти по всему списку до {format_int_cell(AUTO_SCAN_MARKET_LIMIT)} акций такими пачками."
+            ),
+        )
     st.caption("NASDAQ/NYSE/AMEX · обычные акции до 5 букв · без ETF, фондов, юнитов, варрантов, прав, привилегированных акций и долговых нот")
 
-    st.markdown('<div class="desk-section-title">Свежесть и ликвидность</div>', unsafe_allow_html=True)
-    max_stale_days = st.slider(
-        "Свежесть последней свечи, дней",
-        1,
-        10,
-        5,
-        help="Отбрасывает тикеры, у которых последний дневной бар слишком старый.",
-    )
     defaults = ScanConfig()
-    if combo_active:
+    if offsession_active:
+        # Свежесть дневки и дневной долларовый объём к сделкам вне сессии не относятся.
+        max_stale_days = defaults.max_stale_days
+    else:
+        st.markdown('<div class="desk-section-title">Свежесть и ликвидность</div>', unsafe_allow_html=True)
+        max_stale_days = st.slider(
+            "Свежесть последней свечи, дней",
+            1,
+            10,
+            5,
+            help="Отбрасывает тикеры, у которых последний дневной бар слишком старый.",
+        )
+    if combo_active or offsession_active:
         # В объединённом режиме фильтр ликвидности отключён сознательно: там его
         # роль играет сам объёмный всплеск.
         min_dollar_volume = 0
@@ -9294,6 +10381,78 @@ with st.sidebar:
     max_travel_pct = defaults.max_travel_pct
     down_volume_mult = defaults.down_volume_mult
     down_max_gap_down_pct = defaults.down_max_gap_down_pct
+    pm_days = defaults.pm_days
+    pm_mult = defaults.pm_mult
+    pm_min_dollar = defaults.pm_min_dollar
+    pm_use_max_move = defaults.pm_use_max_move
+    pm_max_move_pct = defaults.pm_max_move_pct
+    pm_force = defaults.pm_force
+
+    if offsession_active:
+        st.markdown('<div class="desk-section-title">Вне сессии: постмаркет и премаркет</div>', unsafe_allow_html=True)
+        _pm_kind, _pm_day, _pm_state, _pm_msg = ext_session()
+        (st.success if _pm_state == "active" else st.info)(_pm_msg)
+        st.caption(
+            "⏰ Постмаркет 16:05–20:00 ET (первые 5 минут после закрытия — принты аукциона "
+            "закрытия, их не считаем), премаркет 4:00–9:29 ET. Найденное копится с начала "
+            "сессии. Последний скан — в 19:58 и 9:28. Днём висит итог утреннего премаркета, "
+            "ночью и в выходные — итог последнего постмаркета. Автоскан работает, ТОЛЬКО "
+            "пока страница открыта на телефоне."
+        )
+        pm_days = st.slider(
+            "Сравнивать с N прошлыми такими же сессиями",
+            3,
+            10,
+            defaults.pm_days,
+            1,
+            help="Вечером — с постмаркетами N прошлых торговых дней, утром — с их "
+                 "премаркетами. Пять — рабочая неделя.",
+        )
+        pm_mult = st.slider(
+            "Сегодня ≥ × самого громкого из них",
+            1.5,
+            20.0,
+            defaults.pm_mult,
+            0.5,
+            help="Сравниваем с МАКСИМУМОМ, а не со средним: если всплеск уже был на этой "
+                 "неделе, планка поднята, и повтор того же уровня сигналом не считается.",
+        )
+        pm_min_dollar = st.number_input(
+            "Мин. $ в текущей сессии (пре/пост)",
+            0,
+            10_000_000,
+            defaults.pm_min_dollar,
+            25_000,
+            help="Отсекает бумаги с мелочью в текущей сессии. Одну крупную сделку (блок) "
+                 "НЕ отсекает — такие помечены в сигнале «⚠ блок». Текущая сессия неполная, "
+                 "пока идёт, — это нормально: чем раньше объём перекрыл недельный максимум, "
+                 "тем сильнее событие.",
+        )
+        pm_use_max_move = st.toggle(
+            "Отсекать убежавшие",
+            value=defaults.pm_use_max_move,
+            help="Бумага, уже прошедшая десятки процентов вне сессии, интересна меньше: "
+                 "вход поздний, а риск отката высокий. Включи — и такие уйдут из выдачи.",
+        )
+        if pm_use_max_move:
+            pm_max_move_pct = st.slider(
+                "Ход вне сессии не больше, %",
+                5.0,
+                100.0,
+                defaults.pm_max_move_pct,
+                5.0,
+                help="От ПОСЛЕДНЕГО ЗАКРЫТИЯ (вечером — сегодняшнего, утром — вчерашнего) "
+                     "по самому далёкому краю сессии. Сходила на +40% и вернулась к +5% — "
+                     "всё равно отсеется. Порог одинаковый для роста и падения.",
+            )
+        if not (_pm_kind == "pre" and _pm_state == "active"):
+            pm_force = st.toggle(
+                "Показать утренний премаркет (задним числом)",
+                value=defaults.pm_force,
+                help="Днём режим молчит: утренние всплески уже отыграны основной сессией, "
+                     "а постмаркет ещё не начался. Включи, чтобы посмотреть последний "
+                     "премаркет задним числом — вместо текущего постмаркета или его итога.",
+            )
 
     if combo_active:
         st.markdown('<div class="desk-section-title">Взрыв из базы</div>', unsafe_allow_html=True)
@@ -9421,8 +10580,16 @@ with st.sidebar:
     st.markdown('<div class="desk-section-title">Цена</div>', unsafe_allow_html=True)
     # У режимов разные привычные коридоры: взрыв базы живёт в дешёвых бумагах,
     # а опционы бывают в основном у бумаг дороже.
-    default_min_price = 5.0 if down_opt_active else defaults.min_price
-    default_max_price = 200.0 if down_opt_active else defaults.max_price
+    default_min_price = (
+        5.0 if down_opt_active
+        else OFFSESSION_DEFAULT_MIN_PRICE if offsession_active
+        else defaults.min_price
+    )
+    default_max_price = (
+        200.0 if down_opt_active
+        else OFFSESSION_DEFAULT_MAX_PRICE if offsession_active
+        else defaults.max_price
+    )
     min_price, max_price = st.slider(
         "Диапазон цены акции, $",
         min_value=0.0,
@@ -9472,6 +10639,8 @@ with st.sidebar:
             help="Пачки идут подряд. Этот интервал начинается только после проверки всего списка рынка.",
         )
         st.caption(
+            "«Вне сессии» проверяет весь рынок за один прогон, как PULSE."
+            if offsession_active else
             f"Весь рынок будет проверен пачками по {format_int_cell(max_tickers)} акций; "
             "между пачками паузы нет."
         )
@@ -9479,15 +10648,58 @@ with st.sidebar:
         auto_scan = False
     if st.button("Сбросить повторы Telegram", width="stretch"):
         st.session_state.notified_signals = set()
+        _tg_store = telegram_sent_store()
+        with _tg_store["lock"]:
+            _tg_store["keys"].clear()
         st.success("Повторы сброшены.")
 
 # ── AUTO REFRESH ──────────────────────────────────────────────────
 auto_batch_in_progress = bool(int(st.session_state.get("auto_scan_offset") or 0) > 0)
-auto_refresh_interval_ms = (
-    CONTINUOUS_AUTO_REFRESH_SECONDS * 1000
-    if auto_batch_in_progress
-    else auto_interval * 60 * 1000
-)
+# Следующую пачку запускает rerun_app() в конце страницы, а таймер здесь — только
+# страховка, если тот перезапуск потерялся. Раньше страховка стояла на 5 секунд, а
+# пачка идёт дольше: тик прерывал её посередине, Streamlit начинал страницу заново,
+# и вторая пачка стартовала снова и снова — обход рынка дальше первой пачки не шёл.
+# Теперь страховка заведомо длиннее пачки: вдвое больше последнего скана + 30 с.
+_last_batch_seconds = int(st.session_state.get("last_scan_seconds") or 0)
+if auto_batch_in_progress:
+    auto_refresh_interval_ms = max(CONTINUOUS_AUTO_REFRESH_SECONDS * 12, _last_batch_seconds * 2 + 30) * 1000
+else:
+    # Таймер компонента стартует заново на каждой отрисовке страницы. Поэтому:
+    # — если до следующего обхода ещё есть время, тик ставим ровно на этот момент;
+    # — если обход начнётся в ЭТОМ прогоне, тик ставим ПОСЛЕ его конца (интервал +
+    #   полторы длительности прошлого скана). Раньше тик через «интервал» рвал скан,
+    #   который шёл дольше интервала, и он начинался заново по кругу без конца.
+    _auto_due_sec = int(auto_interval) * 60
+    _auto_prev = st.session_state.get("auto_last_run")
+    _auto_left = None
+    if _auto_prev is not None:
+        try:
+            _auto_left = _auto_due_sec - (now_et() - _auto_prev).total_seconds()
+        except Exception:
+            _auto_left = None
+    if _auto_left is not None and _auto_left > 0:
+        auto_refresh_interval_ms = (int(_auto_left) + 3) * 1000
+    else:
+        auto_refresh_interval_ms = (_auto_due_sec + int(_last_batch_seconds * 1.5) + 30) * 1000
+# «Вне сессии»: тик подгоняем к двум моментам, как в PULSE — к ПОСЛЕДНЕМУ скану сессии
+# (9:28 / 19:58), чтобы он не ждал следующего интервала (пришёлся бы после конца окна),
+# и к НАЧАЛУ следующей сессии (16:05 / 4:00), чтобы первый скан не опаздывал.
+# +3 с — запас, чтобы тик точно пришёл ПОСЛЕ отметки; не чаще раза в 5 с.
+if offsession_active and not pm_force and not auto_batch_in_progress:
+    try:
+        _ar_now = now_et()
+        _ar_kind, _ar_day, _ar_state, _ = ext_session(_ar_now)
+        _ar_marks = [_next_ext_start(_ar_now)]
+        if _ar_state == "active":
+            _ar_marks.append(_ext_last_call(_ar_day, _ar_kind))
+        for _ar_mark in _ar_marks:
+            if _ar_now < _ar_mark:
+                auto_refresh_interval_ms = min(
+                    auto_refresh_interval_ms,
+                    max(5000, int((_ar_mark - _ar_now).total_seconds() * 1000) + 3000),
+                )
+    except Exception as exc:
+        LOGGER.info("off-session refresh alignment failed: %s", exc)
 if auto_scan_requested and st_autorefresh is not None and not st.session_state.get("auto_scan_running"):
     st_autorefresh(interval=auto_refresh_interval_ms, key="accumulation_autorefresh")
 elif auto_scan_requested and st_autorefresh is None:
@@ -9515,10 +10727,16 @@ cfg = ScanConfig(
     max_travel_pct=float(max_travel_pct),
     down_volume_mult=float(down_volume_mult),
     down_max_gap_down_pct=float(down_max_gap_down_pct),
+    pm_days=int(pm_days),
+    pm_mult=float(pm_mult),
+    pm_min_dollar=int(pm_min_dollar),
+    pm_use_max_move=bool(pm_use_max_move),
+    pm_max_move_pct=float(pm_max_move_pct),
+    pm_force=bool(pm_force),
 )
 
 active_result_signature = (
-    f"{cfg!r}|exchange={exchange}|market_range={min_price:g}:{max_price:g}|"
+    f"{cfg!r}|exchange={exchange}|country={country_mode}|market_range={min_price:g}:{max_price:g}|"
     f"source={data_source}|realtime={int(alpaca_realtime)}"
 )
 previous_result_signature = str(st.session_state.get("results_config_signature") or "")
@@ -9532,6 +10750,10 @@ if previous_result_signature and previous_result_signature != active_result_sign
     st.session_state.auto_last_run = None
     st.session_state.ai_analysis_result = {}
     st.session_state.ai_analysis_error = ""
+    # Выдача стёрта — значит, и «полного итога» на экране больше нет. Без этого после
+    # смены настройки туда и обратно ночью висел бы пустой экран до 4:00.
+    st.session_state.ext_results_final_key = None
+    st.session_state.ext_last_completed = None
     clear_ticker_ai_analysis_state(clear_controls=True)
 st.session_state.results_config_signature = active_result_signature
 
@@ -9543,6 +10765,21 @@ mode_label = SCANNER_LABELS.get(cfg.scanner_mode, "Скринер")
 alpaca_freshness_label = "real-time" if alpaca_realtime else f"{ALPACA_SIP_DELAY_MINUTES} мин"
 alpaca_freshness_tone = "green" if alpaca_realtime else "amber"
 
+# «Вне сессии»: какая сессия сейчас в работе — видно прямо в шапке.
+session_chip = ""
+ext_kind = ext_day = ext_state = ext_msg = None
+if cfg.scanner_mode == SCANNER_OFFSESSION:
+    ext_kind, ext_day, ext_state, ext_msg = ext_target(cfg.pm_force)
+    _hs0, _he0 = _ext_bounds(ext_day, ext_kind)
+    _hs_state = {"active": "идёт", "regular": "итог", "done": "итог",
+                 "forced": "задним числом"}.get(ext_state, "")
+    session_chip = chip(
+        "Сессия",
+        f"{'Постмаркет' if ext_kind == 'post' else 'Премаркет'} {ext_day:%d.%m} · "
+        f"{_hs0:%H:%M}–{_he0:%H:%M} ET · {_hs_state}",
+        "green" if ext_state == "active" else "blue",
+    )
+
 st.markdown(
     f"""
     <div class="desk-header">
@@ -9552,6 +10789,7 @@ st.markdown(
         </div>
         <div class="desk-statusbar">
             {chip("Рынок", status_text, status_tone)}
+            {session_chip}
             {chip("Время ET", now_et_str("%H:%M"), "blue")}
             {chip("Телеграм", telegram_label, telegram_tone)}
         </div>
@@ -9620,6 +10858,25 @@ elif cfg.scanner_mode == SCANNER_DOWN_OPT:
             ),
         ]
     )
+elif cfg.scanner_mode == SCANNER_OFFSESSION:
+    setup_chips = "".join(
+        [
+            chip("Режим", mode_label, "blue"),
+            chip("Биржа", exchange),
+            chip("За прогон", format_int_cell(max_tickers)),
+            chip("Цена в сессии", f"${min_price:g}-${max_price:g}"),
+            chip("Объём ≥", f"×{cfg.pm_mult:g} к максимуму за {cfg.pm_days} таких же сессий", "blue"),
+            chip("Мин. $", f"от ${cfg.pm_min_dollar:,}".replace(",", " ")),
+            chip(
+                "Ход вне сессии",
+                f"≤ {cfg.pm_max_move_pct:g}%" if cfg.pm_use_max_move else "без ограничения",
+                "blue" if cfg.pm_use_max_move else "",
+            ),
+            chip("Окна", "пост 16:05–20:00 · пре 4:00–9:30 ET"),
+            chip("Свечи", "Alpaca SIP 1Min", "green"),
+            chip("Alpaca", alpaca_freshness_label, alpaca_freshness_tone),
+        ]
+    )
 else:
     setup_chips = chip("Режим", mode_label, "blue")
 st.markdown(
@@ -9643,6 +10900,12 @@ if send_alerts and not telegram_ready:
     )
 
 batch_size = int(max_tickers)
+# «Вне сессии» идёт целиком за один прогон — про «пачки» там писать нечего.
+batch_phrase = (
+    "весь рынок за один прогон"
+    if cfg.scanner_mode == SCANNER_OFFSESSION
+    else f"пачка {format_int_cell(batch_size)} акций · рынок до {format_int_cell(AUTO_SCAN_MARKET_LIMIT)}"
+)
 auto_running = bool(st.session_state.get("auto_scan_running"))
 if auto_scan:
     current = now_et()
@@ -9650,13 +10913,13 @@ if auto_scan:
         should_auto_run = False
         auto_text = (
             f"Авто-скан: текущая пачка уже выполняется · "
-            f"пачка {format_int_cell(batch_size)} акций · рынок до {format_int_cell(AUTO_SCAN_MARKET_LIMIT)}"
+            f"{batch_phrase}"
         )
     elif int(st.session_state.get("auto_scan_offset") or 0) > 0:
         should_auto_run = True
         last_auto_total = int(st.session_state.last_auto_total or 0)
         next_range_hint = ""
-        if last_auto_total > 0:
+        if last_auto_total > 0 and cfg.scanner_mode != SCANNER_OFFSESSION:
             next_start = min(int(st.session_state.auto_scan_offset or 0), max(0, last_auto_total - 1))
             next_end = min(next_start + batch_size, last_auto_total)
             next_range_hint = (
@@ -9665,7 +10928,7 @@ if auto_scan:
             )
         auto_text = (
             f"Авто-скан: полный обход рынка продолжается без паузы · "
-            f"пачка {format_int_cell(batch_size)} акций · рынок до {format_int_cell(AUTO_SCAN_MARKET_LIMIT)}"
+            f"{batch_phrase}"
             f"{next_range_hint}"
         )
     elif st.session_state.auto_last_run:
@@ -9674,7 +10937,7 @@ if auto_scan:
         should_auto_run = elapsed_sec >= auto_interval * 60
         last_auto_total = int(st.session_state.last_auto_total or 0)
         next_range_hint = ""
-        if last_auto_total > 0:
+        if last_auto_total > 0 and cfg.scanner_mode != SCANNER_OFFSESSION:
             next_start = min(int(st.session_state.auto_scan_offset or 0), max(0, last_auto_total - 1))
             next_end = min(next_start + batch_size, last_auto_total)
             next_range_hint = (
@@ -9683,26 +10946,123 @@ if auto_scan:
             )
         auto_text = (
             f"Авто-скан: интервал {auto_interval} мин после полного обхода · последний круг {elapsed_sec // 60} мин назад · "
-            f"следующий через {remaining // 60} мин · пачка {format_int_cell(batch_size)} акций · "
-            f"рынок до {format_int_cell(AUTO_SCAN_MARKET_LIMIT)}{next_range_hint}"
+            f"следующий через {remaining // 60} мин · {batch_phrase}{next_range_hint}"
         )
     else:
         should_auto_run = True
         auto_text = (
             f"Авто-скан: первый полный обход начинается · после него интервал {auto_interval} мин · "
-            f"пачка {format_int_cell(batch_size)} акций · рынок до {format_int_cell(AUTO_SCAN_MARKET_LIMIT)}"
+            f"{batch_phrase}"
         )
 else:
     should_auto_run = False
     auto_text = f"Ручной запуск: проверит первые {format_int_cell(batch_size)} акций и остановится."
 
+# ── ВНЕ СЕССИИ: ИТОГ, ПОСЛЕДНИЙ СКАН, ПЕРВЫЙ СКАН ─────────────────
+# Как в PULSE. Днём (9:30–16:05) сканировать нечего — висит ИТОГ утреннего премаркета,
+# и автоскан его не трогает (раньше первый же круг после 9:30 стёр бы список гэпперов
+# ровно к открытию). Ночью висит итог постмаркета, если он ПОЛНЫЙ: скан был после
+# 19:58 или уже после конца сессии и без ошибок. Иначе один раз досканируем.
+# В 9:28 и 19:58 скан идёт в любом случае, а в 16:05 и 4:00 — первый скан новой сессии
+# сразу, не дожидаясь интервала.
+offsession_hold = False
+if cfg.scanner_mode == SCANNER_OFFSESSION and not cfg.pm_force and ext_kind is not None:
+    _cur_ext_key = ext_session_key(ext_kind, ext_day)
+    if ext_state == "regular":
+        offsession_hold = True
+    elif ext_state == "done" and st.session_state.get("ext_results_final_key") == (
+        _cur_ext_key, active_result_signature
+    ):
+        offsession_hold = True
+    elif (ext_state == "active" and auto_scan and not auto_running
+          and int(st.session_state.get("auto_scan_offset") or 0) == 0):
+        # Берём ЗАВЕРШЁННЫЙ скан, а не начатый: скан 9:28, прерванный нажатием на телефоне
+        # или тиком, раньше считался «последним» — и последний скан больше не шёл.
+        _last_target = st.session_state.get("ext_last_completed")
+        _last_started = (
+            _last_target[3]
+            if isinstance(_last_target, tuple) and len(_last_target) == 4
+            and _last_target[0] == ext_kind and _last_target[1] == ext_day.isoformat()
+            else None
+        )
+        # Для «первого скана сессии» хватает НАЧАТОГО скана: прерванный первый скан
+        # дальше подхватит обычный интервал.
+        _any_target = st.session_state.get("ext_last_target")
+        _any_started = (
+            _any_target[3] if isinstance(_any_target, tuple) and len(_any_target) == 4 else None
+        )
+        _lc = _ext_last_call(ext_day, ext_kind)
+        _ws = _ext_bounds(ext_day, ext_kind)[0]
+        _sess_gen = "постмаркета" if ext_kind == "post" else "перед открытием"
+        if now_et() >= _lc and (_last_started is None or _last_started < _lc):
+            should_auto_run = True
+            auto_text += f" · последний скан {_sess_gen} ({_lc:%H:%M} ET)"
+        elif _any_started is not None and _any_started < _ws:
+            should_auto_run = True
+            auto_text += f" · {'постмаркет' if ext_kind == 'post' else 'премаркет'} начался — первый скан"
+    if offsession_hold and auto_scan:
+        should_auto_run = False
+        auto_text = (
+            "Авто-скан ждёт: сейчас сделок вне сессии нет, висит итог. "
+            + ("Постмаркет начнётся в " + f"{_ext_bounds(ext_day, 'post')[0]:%H:%M} ET."
+               if ext_state == "regular" else "Премаркет начнётся в 4:00 ET.")
+        )
+
 last_scan_seconds = int(st.session_state.get("last_scan_seconds") or 0)
 if auto_scan_requested and last_scan_seconds > 0:
     auto_text += f" · последний скан {format_seconds(last_scan_seconds)}"
     if last_scan_seconds >= int(auto_interval) * 60:
-        auto_text += " · скан дольше интервала — выбери интервал больше или уменьши пачку"
+        auto_text += (
+            " · скан дольше интервала — выбери интервал больше"
+            if cfg.scanner_mode == SCANNER_OFFSESSION
+            else " · скан дольше интервала — выбери интервал больше или уменьши пачку"
+        )
 
 st.markdown(f'<div class="desk-muted" style="margin:-0.2rem 0 0.65rem;">{html.escape(auto_text)}</div>', unsafe_allow_html=True)
+
+ext_partial_box = None
+if cfg.scanner_mode == SCANNER_OFFSESSION and ext_kind is not None:
+    if ext_state == "forced":
+        st.info(ext_msg)
+    elif ext_state == "regular":
+        _held = filter_results_for_config(st.session_state.results, cfg, data_source, alpaca_realtime)
+        _post_start = _ext_bounds(ext_day, "post")[0]
+        if _held:
+            st.info(
+                f"🔔 Премаркет закрыт в 9:30. Ниже — ИТОГ премаркета {ext_day:%d.%m}. Он больше "
+                f"не обновляется; новые сигналы ищи в «{SCANNER_LABELS[SCANNER_COMBO]}». "
+                f"В {_post_start:%H:%M} ET режим сам перейдёт на постмаркет."
+            )
+        else:
+            st.info(ext_msg)
+    elif ext_state == "done":
+        st.info(ext_msg)
+        ext_partial_box = st.empty()
+        # PULSE пишет «итог» только про ПОЛНЫЙ итог. Если на экране снимок со скана
+        # посреди сессии (автоскан был выключен, телефон спал), честно говорим об этом.
+        _done_rows = filter_results_for_config(st.session_state.results, cfg, data_source, alpaca_realtime)
+        if _done_rows and st.session_state.get("ext_results_final_key") != (
+            ext_session_key(ext_kind, ext_day), active_result_signature
+        ):
+            _done_last = st.session_state.get("ext_last_completed")
+            _done_when = (
+                f" последний скан был в {_done_last[3]:%H:%M} ET"
+                if isinstance(_done_last, tuple) and len(_done_last) == 4
+                and _done_last[1] == ext_day.isoformat()
+                else ""
+            )
+            ext_partial_box.warning(
+                f"Это ещё не полный итог:{_done_when or ' скан был до конца сессии'}. "
+                + ("Авто-скан досканирует сам." if auto_scan_requested
+                   else "Нажми «Сканировать рынок», чтобы досканировать до конца сессии.")
+            )
+    else:
+        st.success(ext_msg)
+    if not auto_scan_requested and ext_state == "active":
+        st.caption(
+            "Авто-скан выключен — сам ничего не запустится. Включи «Авто-скан» в настройках "
+            "и оставь страницу открытой, тогда последний скан в 19:58 / 9:28 пройдёт сам."
+        )
 
 button_col, clear_col = st.columns([1, 1])
 with button_col:
@@ -9718,6 +11078,9 @@ with clear_col:
         st.session_state.auto_last_run = None
         st.session_state.ai_analysis_result = {}
         st.session_state.ai_analysis_error = ""
+        st.session_state.ext_results_final_key = None
+        for _stale_key in ("all_charts_updated_at", "all_charts_updated_count", "all_charts_refresh_error"):
+            st.session_state.pop(_stale_key, None)
         clear_ticker_ai_analysis_state(clear_controls=True)
         st.rerun()
 
@@ -9744,11 +11107,30 @@ if dismissed_now:
             rerun_app()
 
 
-if (start_scan and not auto_running) or (auto_scan and should_auto_run and not auto_running):
+# «Вне сессии» днём (9:30–16:05) сканировать нечего: сделок вне сессии нет. Раньше ручная
+# кнопка всё равно грузила весь список рынка и писала «проверено 5 000», хотя ничего не
+# проверялось.
+offsession_idle = bool(cfg.scanner_mode == SCANNER_OFFSESSION and ext_state == "regular")
+if start_scan and offsession_idle:
+    st.info(
+        "Скан не запускался: идёт основная сессия, сделок вне сессии сейчас нет. "
+        "Утренний премаркет задним числом — переключатель «Показать утренний премаркет» "
+        "в настройках режима."
+    )
+if ((start_scan and not auto_running) or (auto_scan and should_auto_run and not auto_running)) and not offsession_idle:
     is_auto_batch = bool(auto_scan and should_auto_run and not start_scan and not auto_running)
     st.session_state.ai_analysis_result = {}
     st.session_state.ai_analysis_error = ""
-    all_tickers_full = get_market_tickers(exchange, min_price, max_price)
+    st.session_state.pop("universe_notes", None)
+    if cfg.scanner_mode == SCANNER_OFFSESSION:
+        # Цена в списке рынка — последнее ЗАКРЫТИЕ, а вне сессии бумага уже стоит иначе.
+        # Список берём с запасом ×2 и без нижнего порога; настоящую цену проверяет отбор
+        # по сделкам текущей сессии. Как в PULSE.
+        all_tickers_full = get_market_tickers(
+            exchange, 0.0, float(max_price) * OFFSESSION_UNIVERSE_PRICE_SLACK
+        )
+    else:
+        all_tickers_full = get_market_tickers(exchange, min_price, max_price)
     # Страна — сразу после загрузки рынка, до всех остальных фильтров: так счётчики
     # ниже показывают уже отобранное, а не вводят в заблуждение.
     all_tickers_full, country_note = filter_universe_by_country(
@@ -9756,6 +11138,10 @@ if (start_scan and not auto_running) or (auto_scan and should_auto_run and not a
     )
     if country_note:
         st.caption(country_note)
+    if cfg.scanner_mode == SCANNER_OFFSESSION:
+        all_tickers_full, no_cap_note = filter_universe_no_cap(all_tickers_full)
+        if no_cap_note:
+            st.caption(no_cap_note)
     batch_size = max(1, int(max_tickers))
 
     if is_auto_batch:
@@ -9783,7 +11169,11 @@ if (start_scan and not auto_running) or (auto_scan and should_auto_run and not a
         scan_start = 0
         scan_end = min(batch_size, len(all_tickers))
         ticker_infos = all_tickers[:scan_end]
-        scan_scope = f"ручной первые {format_int_cell(len(ticker_infos))} из {format_int_cell(len(all_tickers))}"
+        scan_scope = (
+            f"весь рынок {format_int_cell(len(ticker_infos))}"
+            if cfg.scanner_mode == SCANNER_OFFSESSION and len(ticker_infos) >= len(all_tickers)
+            else f"ручной первые {format_int_cell(len(ticker_infos))} из {format_int_cell(len(all_tickers))}"
+        )
 
     if not ticker_infos:
         st.error("Нет тикеров для сканирования: список рынка не загрузился или фильтры слишком узкие.")
@@ -9801,27 +11191,66 @@ if (start_scan and not auto_running) or (auto_scan and should_auto_run and not a
                 hide_dismissed=False,
             )
         )
-        if is_auto_batch and scan_start == 0:
+        # Строки до скана — на случай, если скан упадёт: тогда возвращаем их как были,
+        # а не показываем пустой экран вместо уже найденного.
+        _old_before_scan = list(active_old_results)
+        _dismissed_ids = set(active_dismissed_tickers())
+        if cfg.scanner_mode == SCANNER_OFFSESSION:
+            # Как PULSE: каждый скан «Вне сессии» проходит весь рынок и ЗАМЕНЯЕТ выдачу.
+            # Бумага, которая перестала подходить (убежала за «Отсекать убежавшие», вышла
+            # из коридора цены), не висит со старыми цифрами. Оставляем только скрытые
+            # крестиком — их скан не проверял, а «Вернуть скрытые» должна их вернуть.
+            active_old_results = [
+                row for row in active_old_results
+                if normalize_ticker_id(row.get("Тикер")) in _dismissed_ids
+            ]
+        elif is_auto_batch and scan_start == 0:
             active_old_results = []
+        elif not is_auto_batch:
+            # Ручной скан перепроверяет эти бумаги заново. Бумага, которая больше не
+            # подходит, не должна висеть со старыми цифрами (в «Падает сегодня» —
+            # тикер со старым «−2% от открытия», хотя он давно в плюсе). Скрытые крестиком
+            # скан пропускает — их строки не трогаем; бумаги без свежих свечей — тоже
+            # (см. ниже, после скана).
+            _rescanned = {normalize_ticker_id(item.get("ticker")) for item in ticker_infos} - _dismissed_ids
+            active_old_results = [
+                row for row in active_old_results
+                if normalize_ticker_id(row.get("Тикер")) not in _rescanned
+            ]
         remember_seen_results(active_old_results)
 
+        st.session_state.scan_unevaluated = set()
+        _scan_completed = False
+        _scan_failed = False
+        _batch_started_at = now_et()
         if is_auto_batch:
             st.session_state.auto_scan_running = True
-            st.session_state.auto_scan_started_at = now_et()
+            st.session_state.auto_scan_started_at = _batch_started_at
         try:
-            hits = scan_market(
-                ticker_infos=ticker_infos,
-                cfg=cfg,
-                data_source=data_source,
-                alpaca_realtime=alpaca_realtime,
-                progress_box=progress_box,
-                status_box=status_box,
-                table_box=table_box,
-                # В режиме с опционами алерты во время скана МОЛЧАТ: опционы
-                # проверяются уже после прохода, и иначе в телефон улетели бы
-                # тикеры, которые эту проверку не прошли.
-                send_alerts=False if cfg.scanner_mode == SCANNER_DOWN_OPT else send_alerts,
-            )
+            if cfg.scanner_mode == SCANNER_OFFSESSION:
+                hits = scan_offsession(
+                    ticker_infos=ticker_infos,
+                    cfg=cfg,
+                    alpaca_realtime=alpaca_realtime,
+                    progress_box=progress_box,
+                    status_box=status_box,
+                    table_box=table_box,
+                    send_alerts=send_alerts,
+                )
+            else:
+                hits = scan_market(
+                    ticker_infos=ticker_infos,
+                    cfg=cfg,
+                    data_source=data_source,
+                    alpaca_realtime=alpaca_realtime,
+                    progress_box=progress_box,
+                    status_box=status_box,
+                    table_box=table_box,
+                    # В режиме с опционами алерты во время скана МОЛЧАТ: опционы
+                    # проверяются уже после прохода, и иначе в телефон улетели бы
+                    # тикеры, которые эту проверку не прошли.
+                    send_alerts=False if cfg.scanner_mode == SCANNER_DOWN_OPT else send_alerts,
+                )
             if cfg.scanner_mode == SCANNER_DOWN_OPT:
                 hits = filter_rows_with_options(hits, cfg, status_box)
                 if send_alerts:
@@ -9838,18 +11267,74 @@ if (start_scan and not auto_running) or (auto_scan and should_auto_run and not a
                             f"Telegram: {unchecked} бумаг не отправлено — по ним не удалось "
                             "проверить опционы. В таблице они есть с пометкой «не проверено»."
                         )
+            _scan_completed = True
         except Exception as exc:
             LOGGER.exception("Market scan batch failed")
             hits = []
+            _scan_failed = True
             st.session_state.scan_errors = [f"Пачка скана: {type(exc).__name__}: {str(exc)[:240]}"]
-            st.error("Пачка скана завершилась с ошибкой. Флаг автоскана сброшен; можно повторить запуск.")
+            st.error("Пачка скана завершилась с ошибкой. Прежние находки оставлены; можно повторить запуск.")
+            # Упавший скан ничего не перепроверил — прежние строки возвращаем как были.
+            active_old_results = _old_before_scan
         finally:
             if is_auto_batch:
                 st.session_state.auto_scan_running = False
                 st.session_state.auto_scan_started_at = None
+            if not _scan_completed and not _scan_failed:
+                # Скан прервали посередине (тик автообновления или нажатие на телефоне).
+                # Запоминаем, сколько он уже шёл: таймер автообновления ниже берёт запас
+                # от этой длительности, иначе тик рвал бы каждый следующий скан снова.
+                st.session_state.last_scan_seconds = max(
+                    int(st.session_state.get("last_scan_seconds") or 0),
+                    elapsed_seconds_since(_batch_started_at),
+                )
+        # Пометки о неполном списке рынка — в «Диагностику» уже после скана (он её
+        # очищает на старте). Заодно такой итог «Вне сессии» не считается полным.
+        for _universe_note in st.session_state.pop("universe_notes", None) or []:
+            remember_error(_universe_note)
+        if not _scan_failed and not is_auto_batch and cfg.scanner_mode != SCANNER_OFFSESSION:
+            _unevaluated = set(st.session_state.get("scan_unevaluated") or ())
+            if _unevaluated:
+                _kept_ids = {normalize_ticker_id(row.get("Тикер")) for row in active_old_results}
+                active_old_results = active_old_results + [
+                    row for row in _old_before_scan
+                    if normalize_ticker_id(row.get("Тикер")) in _unevaluated
+                    and normalize_ticker_id(row.get("Тикер")) not in _kept_ids
+                ]
         hits = mark_new_scan_results(hits)
 
         st.session_state.results = merge_results(hits, active_old_results)
+        # Подписи «графики обновлены…» относятся к ПРОШЛОЙ выдаче — после скана убираем.
+        for _stale_key in ("all_charts_updated_at", "all_charts_updated_count", "all_charts_refresh_error"):
+            st.session_state.pop(_stale_key, None)
+
+        if cfg.scanner_mode == SCANNER_OFFSESSION and not _scan_failed:
+            # Скан дошёл до конца — запоминаем, что именно и когда сканировали. По этой
+            # отметке решается, был ли уже последний скан сессии (9:28 / 19:58).
+            _lt = st.session_state.get("ext_last_target")
+            st.session_state.ext_last_completed = _lt
+            # Итог сессии ПОЛНЫЙ, если прошли весь список без ошибок и либо сессия уже
+            # кончилась, либо скан стартовал не раньше последнего (19:58 / 9:28). Такой
+            # итог ночью держим и больше не пересканируем. С задержкой SIP (16 мин) скан
+            # видит рынок на 16 минут назад — считаем по этому времени, иначе скан в 20:01
+            # с данными до 19:45 объявлялся бы полным итогом.
+            if (isinstance(_lt, tuple) and len(_lt) == 4 and _lt[2] in ("active", "done")
+                    and scan_end >= len(all_tickers) and not st.session_state.get("scan_errors")):
+                try:
+                    _lt_day = date.fromisoformat(str(_lt[1]))
+                    _seen_until = _lt[3] - timedelta(
+                        minutes=0 if alpaca_realtime else ALPACA_SIP_DELAY_MINUTES
+                    )
+                    _sess_end = _ext_bounds(_lt_day, _lt[0])[1]
+                    if (_seen_until >= _ext_last_call(_lt_day, _lt[0])
+                            or (_lt[2] == "done" and _seen_until >= _sess_end)):
+                        st.session_state.ext_results_final_key = (
+                            ext_session_key(_lt[0], _lt_day), active_result_signature
+                        )
+                        if ext_partial_box is not None:
+                            ext_partial_box.empty()   # итог стал полным — пометка больше не нужна
+                except Exception as exc:
+                    LOGGER.info("off-session final mark failed: %s", exc)
 
         progress_box.progress(1.0)
         progress_box.empty()
@@ -9939,7 +11424,7 @@ else:
                 <div class="desk-muted">{empty_text}</div>
             </div>
             <div class="base-results-stats">
-                {chip("Режим", mode_label, "amber" if cfg.scanner_mode == SCANNER_COMBO else "red")}
+                {chip("Режим", mode_label, {SCANNER_COMBO: "amber", SCANNER_OFFSESSION: "blue"}.get(cfg.scanner_mode, "red"))}
                 {chip("Источник", DATA_SOURCE_LABELS.get(data_source, data_source), "green")}
                 {chip("Время ET", now_et_str("%H:%M"))}
             </div>
